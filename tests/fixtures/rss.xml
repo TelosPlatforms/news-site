@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Example RSS</title>
+    <link>https://example.com/</link>
+    <description>An example RSS 2.0 feed.</description>
+    <item>
+      <title><![CDATA[First Item]]></title>
+      <link>https://example.com/first</link>
+      <description><![CDATA[<p>Hello &amp; welcome</p>]]></description>
+      <pubDate>Mon, 20 Dec 2021 15:04:05 GMT</pubDate>
+      <guid isPermaLink="false">first-guid</guid>
+    </item>
+    <item>
+      <title>Second Item</title>
+      <link>https://example.com/second</link>
+      <description>Plain summary</description>
+      <pubDate>Mon, 20 Dec 2021 10:04:05 -0500</pubDate>
+      <guid>https://example.com/second</guid>
+    </item>
+    <item>
+      <title>Third Item</title>
+      <description>No link, no date</description>
+      <guid>https://example.com/third-guid</guid>
+    </item>
+  </channel>
+</rss>
