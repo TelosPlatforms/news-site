@@ -67,6 +67,16 @@ class ParseFeedTests(unittest.TestCase):
         self.assertEqual(third["link"], "https://example.com/third-guid")
         self.assertIsNone(third["published"])
 
+    def test_parses_rss1(self) -> None:
+        items = collector.parse_feed(fixture("rss1.xml"), "Example RDF")
+        self.assertEqual(len(items), 1)
+
+        first = items[0]
+        self.assertEqual(first["title"], "RDF Item")
+        self.assertEqual(first["link"], "https://rdf.example.com/one")
+        self.assertEqual(first["summary"], "RDF summary one")
+        self.assertEqual(first["published"], "2021-12-20T15:04:05+00:00")
+
     def test_parses_atom(self) -> None:
         items = collector.parse_feed(fixture("atom.xml"), "Example Atom")
         self.assertEqual(len(items), 2)
@@ -215,6 +225,36 @@ class CollectTests(unittest.TestCase):
                     for record in logs.records
                 )
             )
+
+    def test_saves_rss1_item(self) -> None:
+        rdf = source("RDF", "https://example.com/rdf")
+        fetch = fetch_map({rdf["url"]: fixture("rss1.xml")})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "news.db"
+            result = collector.collect([rdf], db, fetch=fetch)
+
+            self.assertEqual(result.new_items, 1)
+            self.assertEqual(result.feeds_ok, 1)
+
+            connection = sqlite3.connect(db)
+            try:
+                row = connection.execute(
+                    "SELECT title, link, source, published, summary FROM items"
+                ).fetchone()
+            finally:
+                connection.close()
+
+        self.assertEqual(
+            row,
+            (
+                "RDF Item",
+                "https://rdf.example.com/one",
+                "RDF",
+                "2021-12-20T15:04:05+00:00",
+                "RDF summary one",
+            ),
+        )
 
     def test_missing_date_uses_collection_time(self) -> None:
         rss = source("RSS", "https://example.com/rss")

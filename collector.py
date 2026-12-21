@@ -234,7 +234,9 @@ def _first_text(item: ET.Element, *tags: str) -> str:
 
 
 def _rss_link(item: ET.Element) -> str:
-    link = _text(item.find("link"))
+    # RSS 2.0 puts <link> in no namespace; RSS 1.0/RDF puts it in the
+    # ``http://purl.org/rss/1.0/`` namespace.
+    link = _first_text(item, "link", RSS1_NS + "link")
     if link:
         return link
     guid = item.find("guid")
@@ -250,13 +252,15 @@ def _rss_link(item: ET.Element) -> str:
 
 def _parse_rss_item(item: ET.Element, source: str) -> dict:
     return {
-        "title": _text(item.find("title")),
+        "title": _first_text(item, "title", RSS1_NS + "title"),
         "link": _rss_link(item),
         "source": source,
         "published": parse_date(
             _first_text(item, "pubDate", DC_NS + "date") or None
         ),
-        "summary": _first_text(item, "description", CONTENT_NS + "encoded"),
+        "summary": _first_text(
+            item, "description", RSS1_NS + "description", CONTENT_NS + "encoded"
+        ),
     }
 
 
