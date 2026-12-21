@@ -1,0 +1,23 @@
+[
+  {
+    "title": "City Library Extends Weekend Hours",
+    "source": "Example Gazette",
+    "link": "https://example.com/news/library-weekend-hours",
+    "published": "2025-03-02T14:15:00+00:00",
+    "summary": "The central library will stay open until 8pm on Saturdays starting next month, citing a rise in weekend visits."
+  },
+  {
+    "title": "Harbor Cleanup Draws Record Volunteers",
+    "source": "Example Tribune",
+    "link": "https://example.com/news/harbor-cleanup",
+    "published": "2025-01-15T08:30:00Z",
+    "summary": "More than 400 volunteers collected 2.3 tonnes of litter & debris from the waterfront in a single morning."
+  },
+  {
+    "title": "Local Bakery Wins Regional Pie Contest",
+    "source": "Example Herald",
+    "link": "https://example.com/news/bakery-pie-contest",
+    "published": "2025-02-20T19:45:00-05:00",
+    "summary": "Judges praised the winning entry for its \"bold\" filling and flaky crust, awarding the shop its first regional title."
+  }
+]
