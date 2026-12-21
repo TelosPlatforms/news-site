@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example RSS with tracking</title>
+    <link>https://example.com/</link>
+    <description>Tracking parameters that should be stripped.</description>
+    <item>
+      <title>First Item</title>
+      <link>https://example.com/first?utm_source=rss&amp;utm_medium=feed</link>
+      <description>Hello &amp; welcome</description>
+      <pubDate>Mon, 20 Dec 2021 15:04:05 GMT</pubDate>
+    </item>
+    <item>
+      <title>Second Item</title>
+      <link>https://example.com/second?fbclid=abc#comments</link>
+      <description>Plain summary</description>
+      <pubDate>Mon, 20 Dec 2021 10:04:05 -0500</pubDate>
+    </item>
+    <item>
+      <title>Third Item</title>
+      <description>No link, no date</description>
+      <guid>https://example.com/third-guid?utm_source=rss</guid>
+    </item>
+    <item>
+      <title>Extra Item</title>
+      <link>https://example.com/extra?id=42</link>
+      <description>Kept because the query is not tracking</description>
+      <pubDate>Tue, 21 Dec 2021 08:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
