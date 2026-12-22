@@ -6,7 +6,6 @@ Standard library only. Run from anywhere with ``python3 newsroom.py <command>``.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sqlite3
 import sys
@@ -42,7 +41,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         sources = collector.load_sources(args.sources)
-    except (collector.SourceError, json.JSONDecodeError, UnicodeError, OSError) as exc:
+    # SourceError, JSONDecodeError and UnicodeError are all ValueErrors. JSON
+    # decoding can also raise ValueError for oversized integers or RecursionError
+    # for excessive nesting, before source validation or database access.
+    except (ValueError, RecursionError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

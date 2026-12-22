@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -344,11 +345,11 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT needs_update, ready_to_write FROM stories"), [(0, 0)])
         self.assertEqual(self.query("SELECT story_id FROM items ORDER BY id"), [(1,), (None,)])
 
-    def cli(self, sources=None, db=None):
+    def cli(self, sources=None, db=None, command="group", env=None):
         return subprocess.run(
-            [sys.executable, str(ROOT / "newsroom.py"), "group", "--sources",
+            [sys.executable, str(ROOT / "newsroom.py"), command, "--sources",
              str(sources or self.sources_path), "--db", str(db or self.db)],
-            text=True, capture_output=True, check=False,
+            text=True, capture_output=True, check=False, env=env,
         )
 
     def test_real_cli_success_and_counts(self):
@@ -393,6 +394,33 @@ class GroupTests(unittest.TestCase):
         self.sources_path.write_bytes(b'\xff')
         self.assertEqual(self.cli().returncode, 2)
         self.assertEqual(self.db.read_bytes(), before)
+
+    def test_cli_source_decoding_failures_leave_databases_untouched(self):
+        self.insert()
+        self.group()
+        self.insert(source="Feed B")
+        before = self.db.read_bytes()
+        cases = {
+            "oversized integer": (
+                '[{"name":"x","url":"https://x","trusted":' + '9' * 5000 + '}]',
+                "limit",
+            ),
+            "excessive nesting": ('[' * 2000 + '0' + ']' * 2000, "recursion"),
+        }
+        env = {**os.environ, "PYTHONINTMAXSTRDIGITS": "4300"}
+        for label, (contents, message) in cases.items():
+            self.sources_path.write_text(contents, encoding="utf-8")
+            for command in ("group", "collect"):
+                for db in (self.db, self.root / "new" / "news.db"):
+                    with self.subTest(case=label, command=command, db=db):
+                        result = self.cli(db=db, command=command, env=env)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        self.assertTrue(result.stderr.startswith("error: "), result.stderr)
+                        self.assertIn(message, result.stderr.lower())
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(self.db.read_bytes(), before)
+                        self.assertFalse((self.root / "new").exists())
 
     def test_cli_database_error(self):
         result = self.cli(db=self.root)  # A directory is not a SQLite database.
