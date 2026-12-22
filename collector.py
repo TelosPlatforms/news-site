@@ -322,14 +322,20 @@ def parse_feed(data: bytes, source: str) -> list[dict]:
     return results
 
 
-def open_db(path: str | Path) -> sqlite3.Connection:
-    """Open (creating if needed) the SQLite database at ``path``."""
+def init_db(connection: sqlite3.Connection) -> None:
+    """Create the items table, leaving transaction control to the caller."""
+    connection.execute(_SCHEMA)
+
+
+def open_db(path: str | Path, *, initialize: bool = True) -> sqlite3.Connection:
+    """Open the database, optionally deferring schema creation to the caller."""
     db_path = Path(path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(db_path)
     connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute(_SCHEMA)
-    connection.commit()
+    if initialize:
+        init_db(connection)
+        connection.commit()
     return connection
 
 

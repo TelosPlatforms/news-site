@@ -8,9 +8,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 import sys
 
 import collector
+import grouper
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,25 +29,40 @@ def main(argv: list[str] | None = None) -> int:
         "--db", default=str(collector.DEFAULT_DB), help="path to news.db"
     )
 
+    group_parser = subparsers.add_parser("group", help="group collected items into stories")
+    group_parser.add_argument(
+        "--sources", default=str(collector.DEFAULT_SOURCES), help="path to sources.json"
+    )
+    group_parser.add_argument(
+        "--db", default=str(collector.DEFAULT_DB), help="path to news.db"
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
-    if args.command == "collect":
-        try:
-            sources = collector.load_sources(args.sources)
-        except (
-            collector.SourceError,
-            json.JSONDecodeError,
-            FileNotFoundError,
-            OSError,
-        ) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
+    try:
+        sources = collector.load_sources(args.sources)
+    except (collector.SourceError, json.JSONDecodeError, UnicodeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
+    if args.command == "collect":
         result = collector.collect(sources, args.db)
         print(
             f"collect: {result.new_items} new items from {result.feeds_ok} feeds "
             f"({len(result.skipped)} skipped)"
+        )
+        return 0
+
+    if args.command == "group":
+        try:
+            result = grouper.group(sources, args.db)
+        except (sqlite3.Error, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"group: {result.assigned} items assigned; {result.ready} stories ready; "
+            f"{result.updates} updates pending"
         )
         return 0
 
