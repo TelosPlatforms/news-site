@@ -1,0 +1,13 @@
+[
+  {"choices":[{"message":{"content":"{\"story_id\": null}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": 1}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": null}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": 2}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": null}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": 3}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": 3}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": null}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": 4}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": null}"},"finish_reason":"stop"}]},
+  {"choices":[{"message":{"content":"{\"story_id\": null}"},"finish_reason":"stop"}]}
+]
