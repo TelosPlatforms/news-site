@@ -268,6 +268,20 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT ready_to_write FROM stories ORDER BY id"), [(0,), (0,), (1,)])
         self.assertEqual(self.payloads(), [{"item": None, "candidates": []}])
 
+    def test_readiness_requires_distinct_untrusted_sources(self):
+        self.insert("first report", source="Feed A")
+        self.insert("second report", source="Feed A")
+        self.answers = [response(), response(1)]
+        self.assertEqual(self.group(), grouper.GroupResult(2, 0, 0))
+        self.assertEqual(self.query("SELECT story_id FROM items ORDER BY id"), [(1,), (1,)])
+        self.assertEqual(self.query("SELECT ready_to_write FROM stories WHERE id=1"), [(0,)])
+
+        self.insert("third report", source="Feed B")
+        self.answers = [response(1)]
+        self.assertEqual(self.group(), grouper.GroupResult(1, 1, 0))
+        self.assertEqual(self.query("SELECT story_id FROM items ORDER BY id"), [(1,), (1,), (1,)])
+        self.assertEqual(self.query("SELECT ready_to_write FROM stories WHERE id=1"), [(1,)])
+
     def test_readiness_sources_trust_history_aging_and_updates(self):
         self.write_sources(trusted=("Feed A",))
         self.insert("trusted")
