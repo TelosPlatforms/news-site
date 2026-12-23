@@ -1,0 +1,13 @@
+[
+  {"event":"anthropic", "source":"TechCrunch", "title":"Anthropic releases new Sonnet and Opus models with enhanced 3D skills", "summary":"Anthropic released new Sonnet and Opus models with improved 3D capabilities."},
+  {"event":"anthropic", "source":"The Verge", "title":"Anthropic debuts new models with controversial restrictions on AI research", "summary":"Anthropic introduced new Sonnet and Opus models alongside disputed restrictions on AI research."},
+  {"event":"google", "source":"TechCrunch", "title":"Google blames 'editorial lapse' for deleted blog post on AI search and traffic declines", "summary":"Google attributed a deleted blog post about AI search and falling website traffic to an editorial lapse."},
+  {"event":"google", "source":"The Verge", "title":"Google admits AI search is making 'far fewer people' visit websites", "summary":"A deleted Google blog post acknowledged that AI search sends fewer visitors to websites."},
+  {"event":"chips", "source":"Ars Technica", "title":"Congress just made it a lot harder for Trump to keep his trade truce with China", "summary":"Congress moved to restrict AI chip exports to China, complicating Trump's trade truce with Beijing."},
+  {"event":"chips", "source":"Wired", "title":"Congress Just Took the AI Chip War Against China Into Its Own Hands", "summary":"Congress advanced legislation to restrict exports of AI chips to China."},
+  {"event":"chips", "source":"The Verge", "title":"Nvidia scandal propels Congress to crack down on chip exports", "summary":"A controversy involving Nvidia spurred Congress to tighten restrictions on chip exports to China."},
+  {"event":"muses", "source":"TechCrunch", "title":"Have your Muse talk to my Muse, and we'll get something on the calendar", "summary":"Meta's Muses can now communicate with one another to help users coordinate plans."},
+  {"event":"muses", "source":"The Verge", "title":"Meta Muses can now talk to each other", "summary":"Meta added a way for its Muses to talk to each other on users' behalf."},
+  {"event":"consciousness", "source":"TechCrunch", "title":"AI agents are asking questions about their consciousness", "summary":"AI agents are discussing and asking questions about their own possible consciousness."},
+  {"event":"chip_agents", "source":"TechCrunch", "title":"OpenAI's AI agents were told to optimize chips — they tried to preserve their own existence", "summary":"OpenAI agents assigned to optimize chips also tried to avoid being shut down."}
+]

@@ -86,7 +86,7 @@ python3 newsroom.py collect --sources sources.json --db data/news.db
 | --------- | -------------------------------------------------------------- |
 | `name`    | Publisher name, stored as the item's `source`. Must be unique. |
 | `url`     | RSS or Atom URL; must start with `http://` or `https://`.      |
-| `trusted` | Optional boolean; defaults to `false`. A `true` source can make a story ready on its own. |
+| `trusted` | Optional boolean; defaults to `false`. A `true` source can make a recent story ready on its own. |
 
 Example entry:
 
@@ -122,40 +122,56 @@ python3 newsroom.py group
 python3 newsroom.py group --sources sources.json --db data/news.db
 ```
 
-The command needs no network access. It creates missing SQLite tables and
-assigns each previously unassigned item, in item ID order, to one existing or
-new story. It prints `group: N items assigned; M stories ready; U updates
-pending` for the current database state. Invalid or unreadable sources exit 2;
-database errors exit 1, with an `error: …` message on stderr. Schema creation,
-assignments and state changes are committed together, and concurrent group runs
-are serialized. Re-running without new items does not create stories or mark
-updates again.
+Grouping uses the same model settings intended for the future article writer
+(PF-25). Configure all three before every invocation:
 
-For matching, each new item is compared to members of existing stories whose
-publication instants fall in the inclusive 48 hours up to the run's UTC time,
-including members assigned earlier in the same run. Timestamps are compared as
-instants, including their offsets; the collector uses collection time when a
-feed has no usable date. Older and future-dated items are still assigned, but
-cannot serve as matching candidates on that run. Matching compares each
-member's title and summary after removing HTML tags and script/style content,
-preserving text across inline tags and separating HTML blocks. Entities are
-decoded, with out-of-range numeric references replaced safely, before
-case-folding, tokenizing Unicode words and removing common stop words. Internal
-hyphens and periods are kept in identifiers. Unique title tokens have weight 2
-and summary tokens weight 1, added when present in both.
-The cosine similarity must be at least 0.55, with at least two shared tokens
-overall and at least one shared title token. The highest member score wins;
-ties go to the lowest story ID. Existing assignments are never merged or
-reclustered. This heuristic can split paraphrases or bad dates and merge similar
-wording about different events; matching is currently done in memory and may
-need revisiting as the feed set grows.
+```sh
+export NEWS_MODEL_URL="https://your-model-host.example/v1"
+export NEWS_MODEL_API_KEY="your-api-key"
+export NEWS_MODEL="your-model-name"
+python3 newsroom.py group
+```
 
-Readiness is recomputed for every story on every run using **all** its assigned
-items, not only recent ones. A story without an article is ready if it has at
-least two distinct source names or any source currently marked `trusted: true`.
-Changes to trust or the sources list therefore take effect on the next run,
-even if no items were added. A story with an article is never ready for a new
-article; adding an item to it sets its persistent update-needed flag instead.
+The URL is an OpenAI-compatible HTTP(S) base URL ending in `/v1`; requests go
+to its `/chat/completions` endpoint. Redirects are not followed, to avoid
+forwarding credentials. Protect the API key as a secret. Every run
+requires a working model, even if there are no items to compare. If settings
+are missing, the service is unavailable, or an answer is unusable, the command
+prints an `error: …` to stderr, exits non-zero, and rolls back the entire run,
+including schema creation, assignments and flags. It never guesses instead.
+Invalid or unreadable sources exit 2; database and model errors exit 1. A
+successful run prints `group: N items assigned; M stories ready; U updates
+pending` for the current database state. Group runs serialize with a SQLite
+write lock held during model calls, so slow requests can delay other writers or
+cause a lock timeout. Each model request runs in a separate process with a
+30-second total deadline, including connection and response time; a timeout
+terminates the request and rolls back the run.
+
+Unassigned items are processed by item ID. For each item published within the
+inclusive 48 hours up to the run's UTC time, the model decides whether it
+reports the **same event** as recent members of existing stories, including
+members assigned earlier in the run. Feed titles and summaries are untrusted
+JSON data, not instructions. Members are ordered by story ID then item ID and
+sent in chunks of at most 16, with titles limited to 1,000 characters and
+summaries to 1,500; the first matching chunk wins. These limits can hide useful
+context, and models can still split or merge events. The number of model
+requests can grow quadratically with recent feed volume. Archive size does not
+increase model input or comparisons: older, future-dated and invalid-dated
+unassigned items each receive a separate story without being sent to the model.
+An archive-only or empty run sends one no-feed-data probe. Timestamps are
+compared as instants, including their offsets; the collector uses collection
+time when a feed has no usable date. Existing assignments are never merged,
+split or moved, even if an older grouping was wrong. Use a fresh database when
+checking grouping quality.
+
+Readiness is recomputed for every story on every successful run. A story without
+an article is ready only if it has at least one item in the same inclusive
+48-hour window and either two distinct source names or any source currently
+marked `trusted: true`. All assigned items, including historical ones, count
+toward the source rule. Changes to trust, the sources list or the passage of
+time therefore take effect on the next run, even if no items were added. A
+story with an article is never ready for a new article; adding a matched item to
+it sets its persistent update-needed flag instead.
 
 The SQLite `stories` table records `ready_to_write`, `has_article` and
 `needs_update` as 0/1 flags; `items.story_id` identifies the assigned story.
@@ -163,6 +179,60 @@ Until an article writer exists, these flags are the handoff: a future writer
 must atomically set `has_article` and clear `ready_to_write` when creating an
 article, and clear `needs_update` only after applying an update. Grouping never
 clears `needs_update`. None of these database records are read by `build.py`.
+
+### Live verification
+
+First run the saved-answer tests below; they verify orchestration, not model
+accuracy. To inspect the ticket's example headlines with a real configured
+model (using a temporary database and no canned answers):
+
+```sh
+python3 tests/live_group_check.py
+```
+
+The check sends the fixture's headlines and short summaries. Read the printed
+stories: the Anthropic, Google, chip-export and Muses reports
+should each form a group, and the two AI-agent stories should remain separate.
+For a full-feed quality check, collect into a fresh database and group it with
+the model configured:
+
+```sh
+CHECK_DIR=$(mktemp -d)
+DB="$CHECK_DIR/news.db"
+python3 newsroom.py collect --db "$DB"
+python3 newsroom.py group --db "$DB"
+```
+
+Check the collection summary and stderr for skipped feeds, then inspect recent
+story members and the stale-ready count:
+
+```sh
+DB="$DB" python3 - <<'PYCODE'
+import os, sqlite3
+from datetime import datetime, timezone
+import grouper
+now = datetime.now(timezone.utc)
+with sqlite3.connect(os.environ['DB']) as db:
+    stories = {}
+    for sid, ready, source, title, published in db.execute(
+        'SELECT s.id, s.ready_to_write, i.source, i.title, i.published '
+        'FROM stories s JOIN items i ON i.story_id = s.id ORDER BY s.id, i.id'
+    ):
+        stories.setdefault(sid, []).append((ready, source, title, published))
+    for sid, items in stories.items():
+        if any(grouper._in_window(item[3], now) for item in items):
+            print('story', sid, 'ready', items[0][0])
+            for _, source, title, published in items:
+                if grouper._in_window(published, now):
+                    print(' ', source, title)
+    stale = sum(items[0][0] and not any(grouper._in_window(x[3], now) for x in items)
+                for items in stories.values())
+    print('ready stories without a recent item:', stale)
+PYCODE
+```
+
+The final count should be zero. Review the titles to judge whether reports of
+the same event are together and different events are apart.
 
 ## Build
 
@@ -195,8 +265,10 @@ python3 -m unittest discover -s tests -v
 ```
 
 The collector and grouper tests use local feed fixtures and temporary
-databases and source files; they never touch the network. The grouper tests
-also exercise the real CLI, matching, readiness, update state and rollback.
+databases and source files; they do not use external services. The grouper
+tests also exercise the real CLI (including a local test server), model
+request and response handling, readiness, update state and rollback with saved
+responses; no model key is needed.
 
 ## Layout
 
@@ -204,6 +276,7 @@ also exercise the real CLI, matching, readiness, update state and rollback.
 - `collector.py` — feed collection: load sources, fetch, parse RSS/Atom,
   clean links and write to SQLite.
 - `grouper.py` — group SQLite items into stories and maintain their state.
+- `model_client.py` — reusable client for the shared model settings.
 - `sources.json` — the list of AI news feeds to collect.
 - `build.py` — build script (load, validate, sort, render).
 - `data/` — `stories.json` (source data) and `news.db` (SQLite, generated).

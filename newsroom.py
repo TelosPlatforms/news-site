@@ -12,6 +12,7 @@ import sys
 
 import collector
 import grouper
+from model_client import ModelError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "group":
         try:
             result = grouper.group(sources, args.db)
-        except (sqlite3.Error, OSError) as exc:
+        except (sqlite3.Error, OSError, ModelError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         print(
