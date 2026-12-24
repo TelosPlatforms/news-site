@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -71,7 +72,15 @@ def parse_front_matter(text):
         if key in fields:
             raise BuildError(f"duplicate key: {key}")
         raw = raw or ""
-        if key == "sources" and not raw.strip():
+        if key == "held_reasons":
+            try:
+                reasons = json.loads(raw)
+                if not isinstance(reasons, list) or any(not isinstance(x, str) for x in reasons):
+                    raise ValueError
+                fields[key] = reasons
+            except (ValueError, RecursionError):
+                raise BuildError("invalid held reasons") from None
+        elif key == "sources" and not raw.strip():
             sources = []
             while i < end and (not lines[i].strip() or lines[i][0].isspace()):
                 line = lines[i]
@@ -333,9 +342,10 @@ def strings(value):
             yield from strings(item)
 
 
-def load_article(path):
+def load_article(path, data=None):
     try:
-        fields, body = parse_front_matter(path.read_text(encoding="utf-8"))
+        fields, body = parse_front_matter(data.decode("utf-8") if data is not None
+                                          else path.read_text(encoding="utf-8"))
         if fields.get("status") != "published":
             return None
         # XML 1.0 cannot represent controls or lone surrogates.
@@ -391,27 +401,40 @@ blockquote {{ border-left: .2rem solid #aaa; margin-left: 0; padding-left: 1rem;
 
 def article_page(article, index_name):
     esc = html.escape
-    updated = (f' · Updated <time datetime="{esc(article["updated"], quote=True)}">'
+    updated = (f' · Draft updated <time datetime="{esc(article["updated"], quote=True)}">'
                f'{esc(article["updated"])}</time>') if article["updated"] else ""
     sources = "".join(f'<li><a href="{esc(link, quote=True)}">{esc(name)}</a></li>'
                       for name, link in article["sources"])
     content = (f'<article><h1>{esc(article["title"])}</h1><p class="meta">'
-               f'<time datetime="{esc(article["date"], quote=True)}">{esc(article["date"])}</time>'
+               f'{source_date(article)}'
                f'{updated}</p>{markdown(article["body"])}'
                f'<section><h2>Sources</h2><ul>{sources}</ul></section></article>'
                f'<nav><a href="../{quote(index_name, safe="")}">News</a></nav>')
     return shell(article["title"], content)
 
 
+def source_date(article):
+    published = article["published"]
+    if published.year == 1:
+        return "Source publication date unavailable"
+    return (f'Source published <time datetime="{html.escape(published.isoformat(), quote=True)}">'
+            f'{published:%Y-%m-%d %H:%M} UTC</time>')
+
+
 def index_page(articles):
     entries = []
-    for a in articles[:30]:
-        count = len(a["sources"])
-        entries.append(f'<article><h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
-                       f'<p class="meta"><time datetime="{html.escape(a["date"], quote=True)}">'
-                       f'{html.escape(a["date"])}</time> · {count} {"source" if count == 1 else "sources"}</p>'
-                       f'<p>{html.escape(a["teaser"])}</p></article>')
-    return shell("News", "<h1>News</h1>" + ("\n".join(entries) or "<p>No articles yet.</p>"))
+    headlines = []
+    for a in articles:
+        headlines.append(f'<li><a href="#story-{a["slug"]}">{html.escape(a["title"])}</a></li>')
+        entries.append(f'<article id="story-{a["slug"]}"><h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
+                       f'<p class="meta">{source_date(a)}</p>'
+                       f'{markdown(a["body"])}<section><h3>Sources</h3><ul>'
+                       + "".join(f'<li><a href="{html.escape(link, quote=True)}">{html.escape(name)}</a></li>'
+                                 for name, link in a["sources"])
+                       + '</ul></section></article>')
+    contents = ('<nav aria-label="Headlines"><h2>Headlines</h2><ol>' +
+                "".join(headlines) + '</ol></nav>\n' + "\n".join(entries)) if entries else "<p>No checked articles yet.</p>"
+    return shell("News", "<h1>News</h1>" + contents)
 
 
 def feed(articles, base):
@@ -422,9 +445,11 @@ def feed(articles, base):
     for a in articles[:30]:
         item = ET.SubElement(channel, "item")
         link = urljoin(base, "articles/" + a["slug"] + ".html")
-        for key, value in (("title", a["title"]), ("link", link), ("guid", link),
-                           ("pubDate", format_datetime(a["published"], usegmt=True)),
-                           ("description", a["teaser"])):
+        fields = [("title", a["title"]), ("link", link), ("guid", link)]
+        if a["published"].year > 1:
+            fields.append(("pubDate", format_datetime(a["published"], usegmt=True)))
+        fields.append(("description", a["teaser"]))
+        for key, value in fields:
             node = ET.SubElement(item, key)
             if key == "guid":
                 node.set("isPermaLink", "true")
@@ -450,20 +475,69 @@ def read_manifest(root):
         raise BuildError(f"{path}: invalid manifest") from exc
 
 
-def build(articles_dir, out_path, base=DEFAULT_SITE, missing_ok=False):
-    base = site_url(base)
-    directory = Path(articles_dir)
-    try:
-        paths = sorted(path for path in directory.iterdir() if path.suffix == ".md")
-    except FileNotFoundError as exc:
-        if not missing_ok:
-            raise BuildError(f"{directory}: article directory does not exist") from exc
-        paths = []
-    except OSError as exc:
-        raise BuildError(f"{directory}: cannot list article directory: {exc}") from exc
-    articles = [article for path in paths if (article := load_article(path)) is not None]
-    articles.sort(key=lambda a: a["slug"])
+def load_checked(db):
+    import fact_check
+    import writer
+
+    articles = []
+    rows = db.execute(
+        "SELECT m.story_id, m.path, c.digest FROM article_mapping m "
+        "JOIN article_checks c ON c.story_id=m.story_id "
+        "WHERE c.verdict='published' AND NOT EXISTS "
+        "(SELECT 1 FROM pending_writes p WHERE p.story_id=m.story_id) ORDER BY m.story_id"
+    ).fetchall()
+    slugs = set()
+    for sid, path, digest in rows:
+        try:
+            path = Path(path)
+            if not path.is_absolute():
+                continue
+            data = writer.read_target(path)
+            if data is None or writer.digest(data) != digest:
+                continue
+            checked = fact_check.parse(data)
+            if checked.get("status") != "published" or fact_check.deterministic(checked):
+                continue
+            article = load_article(path, data)
+            if article is None or article["slug"] in slugs:
+                continue
+            slugs.add(article["slug"])
+            source_urls = {fact_check.url_key(writer.source_link(url)) for _, url in checked["sources"]}
+            times = []
+            for link, value in db.execute("SELECT link, published FROM items WHERE story_id=?", (sid,)):
+                try:
+                    if fact_check.url_key(writer.source_link(link)) in source_urls:
+                        times.append(parse_date(value, "source publication", False))
+                except (BuildError, writer.WriteError):
+                    pass
+            article["published"] = max(times, default=datetime.min.replace(tzinfo=timezone.utc))
+            article["story_id"] = sid
+            articles.append(article)
+        except (writer.WriteError, fact_check.ArticleError, BuildError, ValueError, OSError):
+            continue
+    articles.sort(key=lambda a: a["story_id"])
     articles.sort(key=lambda a: a["published"], reverse=True)
+    return articles
+
+
+def build(db_path, out_path, base=DEFAULT_SITE):
+    import writer
+    db = writer.open_database(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        result = build_locked(db, out_path, base)
+        db.commit()
+        return result
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def build_locked(db, out_path, base=DEFAULT_SITE):
+    base = site_url(base)
+    articles = load_checked(db)
     root = Path(out_path).parent
     out = Path(out_path)
     if out.name in ("feed.xml", MANIFEST, "articles", "", ".", ".."):
@@ -514,17 +588,15 @@ def build(articles_dir, out_path, base=DEFAULT_SITE, missing_ok=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build published articles.")
-    parser.add_argument("--data", help=argparse.SUPPRESS)
-    parser.add_argument("--articles-dir", help="directory of Markdown articles (default: articles/)")
+    import collector
+    import writer
+    parser.add_argument("--db", default=str(collector.DEFAULT_DB), help="path to news.db")
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="path to index.html")
     parser.add_argument("--site-url", default=DEFAULT_SITE, help="public base URL (default: localhost preview)")
     args = parser.parse_args(argv)
-    if args.data is not None:
-        parser.error("--data is no longer supported; use --articles-dir")
     try:
-        count = build(args.articles_dir or DEFAULT_ARTICLES, args.out, args.site_url,
-                      missing_ok=args.articles_dir is None)
-    except (BuildError, OSError, UnicodeError) as exc:
+        count = build(args.db, args.out, args.site_url)
+    except (BuildError, writer.WriteError, sqlite3.Error, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"wrote {count} published articles to {args.out}")

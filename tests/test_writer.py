@@ -265,7 +265,8 @@ class WriterTests(unittest.TestCase):
         self.assertIsNone(item["page_text"])
         self.assertIn("thin source", instruction)
         self.assertIn("do not pad", instruction)
-        for phrase in ("most important sourced facts", "limits or caveats", "previous value",
+        for phrase in ("most important sourced facts", "limits or caveats",
+                       "material test inputs and constraints", "previous value",
                        "experimental baseline", "what each number measures", "hardware purchase prices",
                        "subscription charges", "payment period", "limitations of earlier",
                        "not just alternative techniques", "qualitative comparisons",
@@ -323,12 +324,11 @@ class WriterTests(unittest.TestCase):
         self.assertTrue(any("nearly doubling the baseline" in article for article in articles))
         self.assertTrue(any("Older query thresholds" in article for article in articles))
 
-        # A chart-only number is not supplied to the model. The editor must add
-        # the verified baseline to the draft before explicitly publishing it.
+        # A manual status cannot authorize publication without a checked digest.
         benchmark_path = next(path for path in self.articles.glob("*.md")
                               if 'title: "Benchmark"' in path.read_text())
         output = self.root / "public" / "index.html"
-        args = [sys.executable, str(ROOT / "build.py"), "--articles-dir", str(self.articles),
+        args = [sys.executable, str(ROOT / "build.py"), "--db", str(self.db),
                 "--out", str(output)]
         result = subprocess.run(args, text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -336,13 +336,10 @@ class WriterTests(unittest.TestCase):
         text = benchmark_path.read_text().replace(
             "nearly doubling the baseline",
             "compared with 10 of 20 for the single-agent baseline")
-        benchmark_path.write_text(text.replace("---\n", "---\nstatus: published\n", 1))
+        benchmark_path.write_text(text.replace("status: draft", "status: published"))
         result = subprocess.run(args, text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        page = (output.parent / "articles" / (benchmark_path.stem + ".html")).read_text()
-        self.assertIn("19 of 20", page)
-        self.assertIn("10 of 20 for the single-agent baseline", page)
-        self.assertNotIn("nearly doubling the baseline", page)
+        self.assertNotIn("Benchmark", output.read_text())
 
     def route_page_worker(self):
         # Route a synthetic public DNS answer to the local fixture server. The
@@ -623,19 +620,18 @@ subprocess.run = route_worker
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "write: 1 created; 0 updated; 0 failed\n")
         output = self.root / "public" / "index.html"
-        args = [sys.executable, str(ROOT / "build.py"), "--articles-dir", str(self.articles), "--out", str(output)]
-        result = subprocess.run(args,
-                                text=True, capture_output=True, env=self.env)
+        args = [sys.executable, str(ROOT / "build.py"), "--db", str(self.db), "--out", str(output)]
+        result = subprocess.run(args, text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(output.is_file())
         self.assertIn("wrote", result.stdout)
         self.assertNotIn("Original headline", output.read_text())
         path = self.output()
-        path.write_text(path.read_text().replace("---\n", "---\nstatus: published\n", 1))
+        path.write_text(path.read_text().replace("status: draft", "status: published"))
         result = subprocess.run(args, text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Original headline", output.read_text())
-        self.assertTrue((output.parent / "articles" / (path.stem + ".html")).exists())
+        self.assertNotIn("Original headline", output.read_text())
+        self.assertFalse((output.parent / "articles" / (path.stem + ".html")).exists())
 
     def test_several_stories_collisions_and_per_story_failure(self):
         self.make_ready()
@@ -673,7 +669,6 @@ subprocess.run = route_worker
             (json.dumps({"choices": [{"message": {"content": json.dumps({"title": "x", "body": BODY}),
                                                   "refusal": "refused"}}]}).encode(), None),
             (None, {"title": "x", "body": "  "}),
-            (None, {"title": "x", "body": "word " * 501}),
             (None, {"title": "x", "body": 123}),
             (None, {"title": "x\ninvalid", "body": BODY}),
         ]
@@ -927,14 +922,13 @@ subprocess.run = route_worker
         result = self.cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(writer.word_count(path.read_text().split('---\n', 2)[2]), 500)
-        before = path.read_bytes()
         self.execute("UPDATE stories SET needs_update=1")
         self.server.article = {"title": "too long", "body": "word " * 496}
         result = self.cli()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("501 words", result.stderr)
-        self.assertEqual(path.read_bytes(), before)
-        self.assertEqual(self.query("SELECT needs_update FROM stories"), [(1,)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(writer.word_count(path.read_text().split('---\n', 2)[2]), 501)
+        self.assertIn("status: draft", path.read_text())
+        self.assertEqual(self.query("SELECT needs_update FROM stories"), [(0,)])
         self.assertEqual(self.query("SELECT count(*) FROM pending_writes"), [(0,)])
 
     def test_other_markdown_is_saved_on_creation_and_grouped_update(self):
