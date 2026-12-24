@@ -3,8 +3,8 @@ An automated news website, built ticket by ticket by Product Factory (test proje
 
 A small static news site. A Python standard-library collector reads AI news
 feeds into SQLite, a grouper organizes the collected items into stories, a
-writer creates Markdown articles, and a build script reads `data/stories.json`
-and writes a front page to `public/index.html`, newest first.
+writer creates Markdown articles, and a build script publishes manually reviewed
+articles as a front page, article pages and an RSS feed.
 
 The pipeline so far:
 
@@ -13,42 +13,65 @@ The pipeline so far:
 2. `python3 newsroom.py group` — assign collected items to SQLite stories and
    record which stories are ready or need an update.
 3. `python3 newsroom.py write` — create or update articles from grouped stories.
-4. `python3 build.py` — render the front page from `data/stories.json`.
-
-Grouped SQLite stories and Markdown articles are separate from the JSON data
-used by `build.py`; connecting them to the page comes later.
+4. A person reviews every new or rewritten article against all linked sources,
+   then adds `status: published` to its front matter if approved.
+5. `python3 build.py` — build only explicitly published articles.
 
 ## Requirements
 
 Python 3.11 or newer. There is nothing to install: the project uses only the
 standard library, and the tests run with the built-in `unittest` runner.
 
-## Data format
+## Article format and review
 
-Stories live in `data/stories.json` as a JSON array of objects. Each object has
-exactly these five fields:
+The builder reads direct `articles/*.md` files, not `data/stories.json`. Only
+the explicit scalar `status: published` is public; held, draft, unknown and
+missing statuses stay private. Example (the filename stem becomes the URL):
 
-| Field       | Meaning                                                        |
-| ----------- | -------------------------------------------------------------- |
-| `title`     | Headline, shown as a link to `link`.                           |
-| `source`    | Publisher name.                                                |
-| `link`      | Story URL; must start with `http://` or `https://`.            |
-| `published` | Publication time, ISO 8601 **with a timezone** (`Z` or `±hh:mm`). |
-| `summary`   | Short plain-text summary.                                      |
+```markdown
+---
+title: "Harbor cleanup draws volunteers"
+date: "2025-01-15"
+published_at: "2025-01-15T08:30:00Z"
+updated: null
+status: published
+sources:
+  - name: "Example Tribune"
+    link: "https://example.com/news/harbor-cleanup"
+---
 
-All five fields are required and must be non-empty strings. The build fails if a
-field is missing or empty, if `published` is not a valid ISO 8601 timestamp with
-a timezone, or if `link` is not `http(s)`. Example object:
-
-```json
-{
-  "title": "Harbor Cleanup Draws Record Volunteers",
-  "source": "Example Tribune",
-  "link": "https://example.com/news/harbor-cleanup",
-  "published": "2025-01-15T08:30:00Z",
-  "summary": "More than 400 volunteers collected 2.3 tonnes of litter and debris."
-}
+Volunteers cleaned the harbor on Wednesday.
 ```
+
+The front matter parser is deliberately not full YAML. It accepts top-level
+keys with JSON-quoted strings, `null`, or simple unquoted scalars, and an
+indented `sources` list of `name`/`link` pairs as above. Unknown fields
+(including indented review metadata) are ignored. Duplicate keys, ambiguous
+syntax, unreadable files, and malformed published articles fail the build with
+the filename. Published articles require a title, date, nonempty body and at
+least one named absolute HTTP(S) source link. Filename stems may contain ASCII
+letters, digits, underscores and hyphens, starting with a letter or digit.
+
+`date` is a creation date (`YYYY-MM-DD`) or timezone-aware ISO timestamp.
+`published_at`, when present, is a timezone-aware ISO timestamp used for
+ordering and the RSS date. The writer sets it when it creates the article,
+not when an editor subsequently approves it, and preserves it on updates.
+Older date-only files fall back to midnight UTC: their within-day order cannot
+be recovered, but an editor may add a verified `published_at`. Exact ties sort
+by filename. `updated` is null or a timezone-aware timestamp and is displayed
+without changing the article's position or URL.
+
+Review every article's lead, claims, source links, limits, prior values or
+baselines, brevity and event grouping against the complete linked sources,
+including charts and tables. Edit the Markdown to correct errors and add
+important missing comparisons before approving it; leave it without a published
+status if it cannot be verified. For example, when a draft says a benchmark
+result is nearly double a baseline, check the source for the actual baseline
+and include its value and what it measures if available. The writer is not a
+fact checker and links do not establish correctness. Add the status only after
+review. A writer update replaces the file and removes the status: review and
+explicitly reapprove every rewrite. No automatic checker or publishing command
+exists.
 
 ## Collect
 
@@ -255,12 +278,16 @@ or output directory. Run `group` first; an absent or ungrouped database is an
 error. Empty queues do not contact the model. The command reports created,
 updated and failed counts, continues after individual failures, and exits 1 if
 any failed. It does not read `sources.json`.
+After creating or updating an article, the command reminds the editor to review
+the complete sources, including charts, and correct missing baselines and other
+errors before publication.
 
 Each ready story produces `articles/<UTC-date>-<safe-slug>-<story-id>.md`;
 the ID distinguishes identical titles. The default directory and database are
-relative to this repository, regardless of the current directory. YAML front
-matter contains a title, the original UTC date, `updated: null` or a UTC ISO
-timestamp, and distinct source names and links. The Markdown body ends with a
+relative to this repository, regardless of the current directory. Front
+matter contains a title, the original UTC date and creation timestamp
+(`published_at`), `updated: null` or a UTC ISO timestamp, and distinct source
+names and links. The writer does not add a publication status. The Markdown body ends with a
 source list and must be nonempty and at most 500 words, including that
 list but excluding front matter. Thin sources should produce short briefs, not
 padding. The simple count replaces ordinary `[text](url)` links
@@ -299,9 +326,9 @@ supplied text omits it. Extraction and its length limit can still omit relevant
 context, including information in charts. This is not a guarantee: a human must
 review facts, attribution, originality and quotations;
 the presence of links does not prove the claims are correct. Review the rendered
-article too: unexpected formatting can affect the word count, and an unclosed
-code fence or HTML comment can hide the source list. Model-supplied HTML and
-links are not checked for safety.
+article too: unexpected formatting can affect the word count. The builder escapes
+raw HTML and appends a canonical source list even after incomplete formatting;
+invalid body links are rendered as text.
 Model calls can incur costs, including duplicate calls from concurrent writers.
 
 The writer stores absolute paths and creation dates in `article_mapping` and
@@ -347,15 +374,47 @@ From the repo root:
 python3 build.py
 ```
 
-This reads `data/stories.json` and writes `public/index.html`, creating
-`public/` if needed. Prints `wrote N stories to …` and exits 0 on success; on
-invalid data it prints `error: …` to stderr and exits 1 without writing output.
-
-`--data` and `--out` override the default paths:
+This writes `public/index.html`, `public/articles/<filename-stem>.html` for
+every published article, and `public/feed.xml`. The front page and RSS contain
+the newest 30, with a first-sentence teaser; every published article has a
+direct page. With no default `articles/` directory the front page is empty.
+An explicitly supplied missing directory is an error. The old `--data` option
+is no longer supported. Choose another input directory, index path and feed base:
 
 ```sh
-python3 build.py --data data/stories.json --out public/index.html
+python3 build.py --articles-dir articles --out public/index.html --site-url https://example.com/project/
 ```
+
+`--out` selects the index file; the article directory and feed are written
+beside it, and navigation links return to that filename. `--site-url` must be an
+absolute HTTP(S) base URL; it defaults to
+`http://localhost:8000/` for preview. **Deployment must explicitly supply the
+actual public base URL**, including any project-site path, so RSS links work.
+The site itself uses relative links.
+
+The standard-library renderer supports paragraphs, headings, ordinary links,
+ordered and unordered lists, emphasis and block quotes. Text and attributes
+are escaped; unsupported Markdown and raw HTML remain text. Link destinations
+must be safe absolute HTTP(S) URLs, and may contain balanced parentheses.
+Teaser sentence boundaries use heuristics for common abbreviations, not a
+language model; check the resulting teaser when reviewing an article.
+A terminal writer-format Sources list is replaced with one canonical list from
+the source metadata, even if the old list differs. A Sources section containing
+prose or other formatting is retained, and the canonical list is appended.
+
+The builder validates and renders all input before staging output. It keeps
+`.news-site-manifest.json` to remove only its own stale article pages, including
+articles no longer published or deleted, without deleting unrelated files.
+An invalid manifest, symlink or conflicting unmanaged article page fails the
+build. Staging uses a private temporary directory outside the site directory,
+on the same filesystem; a filesystem mounted at the site root cannot be used
+when its parent is on another filesystem. An interrupted process can leave
+`.news-build-*` directories beside the site containing article copies: protect
+them from publication and remove them when no build is running.
+Output replacement involves multiple files and is not atomic: **do not
+deploy a failed or interrupted build**. Rerun successfully before deploying;
+the manifest journal allows stale-page cleanup to recover. Do not modify output
+or run concurrent builds during a build.
 
 View the site by opening `public/index.html` in a browser, or serve it locally:
 
@@ -369,12 +428,15 @@ python3 -m http.server -d public
 python3 -m unittest discover -s tests -v
 ```
 
-The collector, grouper and writer tests use local feed fixtures and temporary
+The build, collector, grouper and writer tests use local fixtures and temporary
 databases and source files; they do not use external services. The grouper
 tests also exercise the real CLI (including a local test server), model
 request and response handling, readiness, update state and rollback with saved
 responses; the writer exercises the CLI, a local fake model and recovery; no
-model key is needed.
+model key is needed. To check real articles, collect real feeds into a temporary
+database, group and write with the model configured, and have a person compare
+each complete article with its linked pages before setting its status. Inspect
+the built pages and feed as well; do not treat generated text as approved.
 
 ## Layout
 
@@ -385,10 +447,10 @@ model key is needed.
 - `model_client.py` — reusable client for the shared model settings.
 - `page_fetch.py` — bounded public-page fetch and paragraph and list-item extraction for the writer.
 - `writer.py` — journaled article creation and updates.
-- `articles/` — generated Markdown articles, not yet used by the front page.
+- `articles/` — generated Markdown articles awaiting manual review/publication.
 - `sources.json` — the list of AI news feeds to collect.
 - `build.py` — build script (load, validate, sort, render).
-- `data/` — `stories.json` (source data) and `news.db` (SQLite, generated).
-- `public/` — build output (`index.html`); generated, not committed.
+- `data/` — `news.db` (SQLite, generated); the old sample `stories.json` is unused.
+- `public/` — generated index, article pages, RSS feed and build manifest.
 - `tests/` — `unittest` tests for the collector, grouper, writer and build script, with
   saved feed fixtures in `tests/fixtures/`.

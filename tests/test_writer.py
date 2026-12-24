@@ -227,11 +227,14 @@ class WriterTests(unittest.TestCase):
         result = self.cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "write: 1 created; 0 updated; 0 failed\n")
+        self.assertIn("including charts; correct missing baselines", result.stderr)
         path = self.output()
         self.assertRegex(path.name, r"^\d{4}-\d{2}-\d{2}-aster-launches-nova-ai-model-1\.md$")
         article = path.read_text()
         self.assertIn('title: "Original headline"', article)
         self.assertIn('updated: null', article)
+        self.assertRegex(article, r'published_at: "\d{4}-\d\d-\d\dT[^" ]+Z"')
+        published_at = article.split('published_at: "')[1].split('"')[0]
         date = article.split('date: "')[1].split('"')[0]
         self.assertEqual(date, datetime.now(timezone.utc).date().isoformat())
         self.assertIn('name: "Feed A"', article)
@@ -269,7 +272,9 @@ class WriterTests(unittest.TestCase):
                        "without inventing exact figures", "never claim",
                        "absent from the supplied text"):
             self.assertIn(phrase, instruction)
-        self.assertEqual(self.cli().stdout, "write: 0 created; 0 updated; 0 failed\n")
+        noop = self.cli()
+        self.assertEqual(noop.stdout, "write: 0 created; 0 updated; 0 failed\n")
+        self.assertNotIn("review:", noop.stderr)
         self.assertEqual(len(self.server.requests), 1)
         self.insert(title="Aster unveils Nova AI model", source="Feed B")
         self.assertIn("1 updates pending", self.group().stdout)
@@ -277,9 +282,11 @@ class WriterTests(unittest.TestCase):
         result = self.cli(directory=self.root / "other")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 updated", result.stdout)
+        self.assertIn("including charts; correct missing baselines", result.stderr)
         self.assertEqual(self.output(), path)
         changed = path.read_text()
         self.assertIn('date: "' + date + '"', changed)
+        self.assertIn('published_at: "' + published_at + '"', changed)
         self.assertRegex(changed, r'updated: "\d{4}-\d\d-\d\dT[^" ]+Z"')
         self.assertIn('[Feed B](https://example.com/item/1)', changed)
         self.assertLess(changed.index(BODY), changed.index("## Sources"))
@@ -302,6 +309,7 @@ class WriterTests(unittest.TestCase):
         result = self.cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("2 created", result.stdout)
+        self.assertIn("including charts; correct missing baselines", result.stderr)
         self.assertEqual(len(self.server.requests), 2)
         benchmark, shopping = [
             json.loads(req[2]["messages"][1]["content"].split("\n", 1)[1])[0]
@@ -314,6 +322,27 @@ class WriterTests(unittest.TestCase):
         articles = [path.read_text() for path in self.articles.glob("*.md")]
         self.assertTrue(any("nearly doubling the baseline" in article for article in articles))
         self.assertTrue(any("Older query thresholds" in article for article in articles))
+
+        # A chart-only number is not supplied to the model. The editor must add
+        # the verified baseline to the draft before explicitly publishing it.
+        benchmark_path = next(path for path in self.articles.glob("*.md")
+                              if 'title: "Benchmark"' in path.read_text())
+        output = self.root / "public" / "index.html"
+        args = [sys.executable, str(ROOT / "build.py"), "--articles-dir", str(self.articles),
+                "--out", str(output)]
+        result = subprocess.run(args, text=True, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Benchmark", output.read_text())
+        text = benchmark_path.read_text().replace(
+            "nearly doubling the baseline",
+            "compared with 10 of 20 for the single-agent baseline")
+        benchmark_path.write_text(text.replace("---\n", "---\nstatus: published\n", 1))
+        result = subprocess.run(args, text=True, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = (output.parent / "articles" / (benchmark_path.stem + ".html")).read_text()
+        self.assertIn("19 of 20", page)
+        self.assertIn("10 of 20 for the single-agent baseline", page)
+        self.assertNotIn("nearly doubling the baseline", page)
 
     def route_page_worker(self):
         # Route a synthetic public DNS answer to the local fixture server. The
@@ -557,6 +586,7 @@ subprocess.run = route_worker
         path = self.output()
         self.assertEqual(path, Path(journal_path))
         self.assertIn('date: "2026-01-02"', path.read_text())
+        self.assertIn('published_at: "2026-01-02T00:00:01Z"', path.read_text())
         self.assertEqual(len(self.server.requests), 1)
 
         self.execute("UPDATE stories SET needs_update=1")
@@ -567,6 +597,18 @@ subprocess.run = route_worker
         self.assertEqual(self.output(), path)
         self.assertIn('date: "2026-01-02"', path.read_text())
         self.assertIn('updated: "2026-01-03T01:02:03Z"', path.read_text())
+        self.assertIn('published_at: "2026-01-02T00:00:01Z"', path.read_text())
+
+    def test_update_preserves_absent_legacy_timestamp(self):
+        self.make_ready()
+        self.assertEqual(self.cli().returncode, 0)
+        path = self.output()
+        text = path.read_text()
+        text = "\n".join(line for line in text.split("\n") if not line.startswith("published_at:"))
+        path.write_text(text)
+        self.execute("UPDATE stories SET needs_update=1")
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertNotIn("published_at:", path.read_text())
 
     def test_collect_group_write_and_build_subprocesses(self):
         self.sources.write_text(json.dumps([
@@ -581,11 +623,19 @@ subprocess.run = route_worker
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "write: 1 created; 0 updated; 0 failed\n")
         output = self.root / "public" / "index.html"
-        result = subprocess.run([sys.executable, str(ROOT / "build.py"), "--out", str(output)],
+        args = [sys.executable, str(ROOT / "build.py"), "--articles-dir", str(self.articles), "--out", str(output)]
+        result = subprocess.run(args,
                                 text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(output.is_file())
         self.assertIn("wrote", result.stdout)
+        self.assertNotIn("Original headline", output.read_text())
+        path = self.output()
+        path.write_text(path.read_text().replace("---\n", "---\nstatus: published\n", 1))
+        result = subprocess.run(args, text=True, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Original headline", output.read_text())
+        self.assertTrue((output.parent / "articles" / (path.stem + ".html")).exists())
 
     def test_several_stories_collisions_and_per_story_failure(self):
         self.make_ready()

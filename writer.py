@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import collector
+import build
 from model_client import ModelClient, ModelError
 from page_fetch import fetch_page
 
@@ -170,7 +171,7 @@ def word_count(body):
     return len(text.split())
 
 
-def render(title, body, items, creation_date, updated):
+def render(title, body, items, creation_date, updated, published_at=None):
     if not body.strip():
         raise WriteError("article body is empty")
     sources = []
@@ -192,8 +193,10 @@ def render(title, body, items, creation_date, updated):
         encoded = json.dumps(value, ensure_ascii=False)
         return re.sub(r"[\x7f-\x9f\u2028\u2029\ufffe\uffff]",
                       lambda match: f"\\u{ord(match.group()):04x}", encoded)
-    front = ["---", "title: " + q(title), "date: " + q(creation_date),
-             "updated: " + (q(updated) if updated else "null"), "sources:"]
+    front = ["---", "title: " + q(title), "date: " + q(creation_date)]
+    if published_at is not None:
+        front.append("published_at: " + q(published_at))
+    front.extend(["updated: " + (q(updated) if updated else "null"), "sources:"])
     for name, link, _, _ in sources:
         front.extend(["  - name: " + q(name), "    link: " + q(link)])
     return ("\n".join(front) + "\n---\n\n" + complete).encode("utf-8")
@@ -525,6 +528,13 @@ def prepare(db, story_id, directory, config):
         old = read_target(path)
         if old is None:
             raise WriteError("mapped article is missing; restore it before retrying")
+        try:
+            fields, _ = build.parse_front_matter(old.decode("utf-8"))
+            published_at = fields.get("published_at")
+            if published_at is not None:
+                build.parse_date(published_at, "published_at", False)
+        except (build.BuildError, UnicodeError):
+            raise WriteError("mapped article has invalid front matter; repair it before retrying") from None
         original = digest(old)
     else:
         # A competing writer may have published after our snapshot.
@@ -560,8 +570,9 @@ def prepare(db, story_id, directory, config):
     if not has:
         date = now.date().isoformat()
         path = Path(directory).resolve() / f"{date}-{slug(items[0]['title'])}-{story_id}.md"
+        published_at = now.isoformat(timespec="seconds").replace("+00:00", "Z")
     updated = now.isoformat(timespec="seconds").replace("+00:00", "Z") if has else None
-    content = render(title, body, items, date, updated)
+    content = render(title, body, items, date, updated, published_at)
     db.execute("BEGIN IMMEDIATE")
     try:
         current = db.execute("SELECT ready_to_write, has_article, needs_update FROM stories WHERE id = ?", (story_id,)).fetchone()
@@ -635,4 +646,8 @@ def write(db_path, articles_dir):
     finally:
         db.close()
     print(f"write: {counts['created']} created; {counts['updated']} updated; {counts['failed']} failed")
+    if counts["created"] or counts["updated"]:
+        print("review: compare each new or rewritten article with its complete sources, "
+              "including charts; correct missing baselines and other errors before "
+              "adding status: published", file=sys.stderr)
     return int(bool(counts["failed"]))
