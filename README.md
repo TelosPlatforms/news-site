@@ -292,9 +292,12 @@ untrusted JSON, with instructions to ignore feed and page commands, write from
 the sources in its own words, quote at most one short sentence per source and
 link all sources. The model is asked to include important facts, caveats, and
 previous values or test baselines when supplied, distinguishing what each
-number measures. Extraction and its length limit can still omit relevant context.
-This is not a
-guarantee: a human must review facts, attribution, originality and quotations;
+number measures, and to explain relevant limitations of the earlier practice
+that a change addresses. It is asked not to invent exact figures for qualitative
+comparisons or claim that a linked source lacks information merely because the
+supplied text omits it. Extraction and its length limit can still omit relevant
+context, including information in charts. This is not a guarantee: a human must
+review facts, attribution, originality and quotations;
 the presence of links does not prove the claims are correct. Review the rendered
 article too: unexpected formatting can affect the word count, and an unclosed
 code fence or HTML comment can hide the source list. Model-supplied HTML and

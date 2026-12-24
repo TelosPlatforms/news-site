@@ -41,7 +41,8 @@ class ModelHandler(BaseHTTPRequestHandler):
             self.send_header("Location", "/article")
             self.end_headers()
             return
-        if self.path in ("/article", "/gzip", "/empty", "/slow", "/interrupted"):
+        if self.path in ("/article", "/gzip", "/empty", "/slow", "/interrupted",
+                         "/benchmark", "/shopping"):
             if self.path == "/slow":
                 time.sleep(2)
             data = (b'<h1>Heading</h1><p>Useful page facts. '
@@ -51,6 +52,13 @@ class ModelHandler(BaseHTTPRequestHandler):
                     if self.path in ("/article", "/gzip") else b"<h1>Empty</h1>")
             if self.path == "/interrupted":
                 data = b"<p>Incomplete page facts.</p>"
+            if self.path == "/benchmark":
+                data = (b"<p>The team solved 19 of 20 problems, nearly doubling "
+                        b"the single-agent baseline.</p><img alt='benchmark chart'>")
+            if self.path == "/shopping":
+                data = (b"<p>Earlier raw-query frequency thresholds filtered out many long "
+                        b"searches because they rarely repeated verbatim.</p>"
+                        b"<p>The new method groups queries by intent with privacy safeguards.</p>")
             if self.path == "/gzip":
                 data = gzip.compress(data)
             self.send_response(200)
@@ -256,7 +264,10 @@ class WriterTests(unittest.TestCase):
         self.assertIn("do not pad", instruction)
         for phrase in ("most important sourced facts", "limits or caveats", "previous value",
                        "experimental baseline", "what each number measures", "hardware purchase prices",
-                       "subscription charges", "payment period"):
+                       "subscription charges", "payment period", "limitations of earlier",
+                       "not just alternative techniques", "qualitative comparisons",
+                       "without inventing exact figures", "never claim",
+                       "absent from the supplied text"):
             self.assertIn(phrase, instruction)
         self.assertEqual(self.cli().stdout, "write: 0 created; 0 updated; 0 failed\n")
         self.assertEqual(len(self.server.requests), 1)
@@ -277,6 +288,32 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(self.cli().returncode, 0)
         self.assertEqual(path.read_text(), changed)
         self.assertEqual(len(self.server.requests), 2)
+
+    def test_comparison_context_and_excerpts_reach_model(self):
+        self.route_page_worker()
+        base = f"http://pages.example:{self.server.server_port}"
+        self.insert(title="Molecular benchmark", link=base + "/benchmark")
+        self.insert(title="Shopping search changes", link=base + "/shopping")
+        self.group()
+        self.server.articles = [
+            {"title": "Benchmark", "body": "The team solved 19 of 20 problems, nearly doubling the baseline."},
+            {"title": "Shopping", "body": "Older query thresholds filtered many longer searches; the new method groups searches by intent."},
+        ]
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 created", result.stdout)
+        self.assertEqual(len(self.server.requests), 2)
+        benchmark, shopping = [
+            json.loads(req[2]["messages"][1]["content"].split("\n", 1)[1])[0]
+            for req in self.server.requests
+        ]
+        self.assertIn("nearly doubling the single-agent baseline", benchmark["page_text"])
+        self.assertNotIn("50%", benchmark["page_text"])
+        self.assertIn("frequency thresholds filtered out many long searches", shopping["page_text"])
+        self.assertIn("rarely repeated verbatim", shopping["page_text"])
+        articles = [path.read_text() for path in self.articles.glob("*.md")]
+        self.assertTrue(any("nearly doubling the baseline" in article for article in articles))
+        self.assertTrue(any("Older query thresholds" in article for article in articles))
 
     def route_page_worker(self):
         # Route a synthetic public DNS answer to the local fixture server. The
