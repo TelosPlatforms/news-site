@@ -11,6 +11,7 @@ import sqlite3
 import sys
 
 import collector
+import fact_check
 import grouper
 import writer
 from model_client import ModelError
@@ -43,12 +44,30 @@ def main(argv: list[str] | None = None) -> int:
     write_parser.add_argument(
         "--articles-dir", default=str(writer.DEFAULT_ARTICLES), help="article output directory"
     )
+    for command in ("check", "held"):
+        command_parser = subparsers.add_parser(command, help=f"{command} mapped articles")
+        command_parser.add_argument("--db", default=str(collector.DEFAULT_DB), help="path to news.db")
+        command_parser.add_argument("--articles-dir", default=str(writer.DEFAULT_ARTICLES),
+                                    help="article directory (existing mappings take precedence)")
+        if command == "check":
+            command_parser.add_argument("--reviewed-source", action="append", default=[], metavar="FILE",
+                                        help="human-reviewed source snapshot (repeatable)")
+    snapshot_parser = subparsers.add_parser("source-snapshot", help="capture a source for visual review")
+    snapshot_parser.add_argument("url", help="source URL")
+    snapshot_parser.add_argument("--article", required=True, help="draft to review against this source")
+    snapshot_parser.add_argument("--out", required=True, help="new JSON review file")
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     if args.command == "write":
         return writer.write(args.db, args.articles_dir)
+    if args.command == "check":
+        return fact_check.check(args.db, args.articles_dir, args.reviewed_source)
+    if args.command == "held":
+        return fact_check.held(args.db, args.articles_dir)
+    if args.command == "source-snapshot":
+        return fact_check.source_snapshot(args.url, args.out, args.article)
 
     try:
         sources = collector.load_sources(args.sources)

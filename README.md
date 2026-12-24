@@ -3,8 +3,9 @@ An automated news website, built ticket by ticket by Product Factory (test proje
 
 A small static news site. A Python standard-library collector reads AI news
 feeds into SQLite, a grouper organizes the collected items into stories, a
-writer creates Markdown articles, and a build script publishes manually reviewed
-articles as a front page, article pages and an RSS feed.
+writer creates Markdown drafts, and a checker compares them with their sources.
+The build publishes eligible checked articles on a front page, individual article
+pages and an RSS feed.
 
 The pipeline so far:
 
@@ -13,65 +14,14 @@ The pipeline so far:
 2. `python3 newsroom.py group` — assign collected items to SQLite stories and
    record which stories are ready or need an update.
 3. `python3 newsroom.py write` — create or update articles from grouped stories.
-4. A person reviews every new or rewritten article against all linked sources,
-   then adds `status: published` to its front matter if approved.
-5. `python3 build.py` — build only explicitly published articles.
+4. `python3 newsroom.py check` — check drafts and updates; publish or hold them.
+5. `python3 newsroom.py held` — list holds and their reasons for an editor.
+6. `python3 build.py` — render only eligible checked articles.
 
 ## Requirements
 
 Python 3.11 or newer. There is nothing to install: the project uses only the
 standard library, and the tests run with the built-in `unittest` runner.
-
-## Article format and review
-
-The builder reads direct `articles/*.md` files, not `data/stories.json`. Only
-the explicit scalar `status: published` is public; held, draft, unknown and
-missing statuses stay private. Example (the filename stem becomes the URL):
-
-```markdown
----
-title: "Harbor cleanup draws volunteers"
-date: "2025-01-15"
-published_at: "2025-01-15T08:30:00Z"
-updated: null
-status: published
-sources:
-  - name: "Example Tribune"
-    link: "https://example.com/news/harbor-cleanup"
----
-
-Volunteers cleaned the harbor on Wednesday.
-```
-
-The front matter parser is deliberately not full YAML. It accepts top-level
-keys with JSON-quoted strings, `null`, or simple unquoted scalars, and an
-indented `sources` list of `name`/`link` pairs as above. Unknown fields
-(including indented review metadata) are ignored. Duplicate keys, ambiguous
-syntax, unreadable files, and malformed published articles fail the build with
-the filename. Published articles require a title, date, nonempty body and at
-least one named absolute HTTP(S) source link. Filename stems may contain ASCII
-letters, digits, underscores and hyphens, starting with a letter or digit.
-
-`date` is a creation date (`YYYY-MM-DD`) or timezone-aware ISO timestamp.
-`published_at`, when present, is a timezone-aware ISO timestamp used for
-ordering and the RSS date. The writer sets it when it creates the article,
-not when an editor subsequently approves it, and preserves it on updates.
-Older date-only files fall back to midnight UTC: their within-day order cannot
-be recovered, but an editor may add a verified `published_at`. Exact ties sort
-by filename. `updated` is null or a timezone-aware timestamp and is displayed
-without changing the article's position or URL.
-
-Review every article's lead, claims, source links, limits, prior values or
-baselines, brevity and event grouping against the complete linked sources,
-including charts and tables. Edit the Markdown to correct errors and add
-important missing comparisons before approving it; leave it without a published
-status if it cannot be verified. For example, when a draft says a benchmark
-result is nearly double a baseline, check the source for the actual baseline
-and include its value and what it measures if available. The writer is not a
-fact checker and links do not establish correctness. Add the status only after
-review. A writer update replaces the file and removes the status: review and
-explicitly reapprove every rewrite. No automatic checker or publishing command
-exists.
 
 ## Collect
 
@@ -201,7 +151,7 @@ The SQLite `stories` table records `ready_to_write`, `has_article` and
 `needs_update` as 0/1 flags; `items.story_id` identifies the assigned story.
 The writer sets `has_article` and clears `ready_to_write` on creation, and
 clears `needs_update` only after applying an update. Grouping never clears
-`needs_update`. None of these database records are read by `build.py`.
+`needs_update`. The build uses story mappings and source publication times.
 
 ### Live verification
 
@@ -278,24 +228,18 @@ or output directory. Run `group` first; an absent or ungrouped database is an
 error. Empty queues do not contact the model. The command reports created,
 updated and failed counts, continues after individual failures, and exits 1 if
 any failed. It does not read `sources.json`.
-After creating or updating an article, the command reminds the editor to review
-the complete sources, including charts, and correct missing baselines and other
-errors before publication.
 
 Each ready story produces `articles/<UTC-date>-<safe-slug>-<story-id>.md`;
 the ID distinguishes identical titles. The default directory and database are
-relative to this repository, regardless of the current directory. Front
+relative to this repository, regardless of the current directory. YAML front
 matter contains a title, the original UTC date and creation timestamp
-(`published_at`), `updated: null` or a UTC ISO timestamp, and distinct source
-names and links. The writer does not add a publication status. The Markdown body ends with a
-source list and must be nonempty and at most 500 words, including that
-list but excluding front matter. Thin sources should produce short briefs, not
-padding. The simple count replaces ordinary `[text](url)` links
-with their labels, then counts whitespace-separated tokens. It does not parse
-Markdown: even list markers and heading markers count as tokens, so the result
-may differ from the number of visible words. The model is asked
+(`published_at`), `updated: null` or a UTC ISO
+timestamp, `status: draft`, and distinct source names and links. The Markdown
+body ends with a source list. The writer asks for 200–500 words when supported
+but never padding: short and overlong results remain drafts for the checker to
+hold. Creation and updates are both ineligible until checked. The writer asks
 for plain paragraphs and ordinary links, without headings, lists, code blocks,
-tables, images, HTML or reference links; other formatting is not rejected.
+tables, images, HTML or reference links; the checker rejects unsupported syntax.
 
 Before each model call the writer fetches each linked page and extracts its HTML
 paragraphs and list items in page order (up to 12,000 characters per page,
@@ -317,18 +261,20 @@ No page fetch occurs for an empty queue or when recovering an existing intent.
 The model receives source titles, summaries, links and available page text as
 untrusted JSON, with instructions to ignore feed and page commands, write from
 the sources in its own words, quote at most one short sentence per source and
-link all sources. The model is asked to include important facts, caveats, and
-previous values or test baselines when supplied, distinguishing what each
-number measures, and to explain relevant limitations of the earlier practice
-that a change addresses. It is asked not to invent exact figures for qualitative
-comparisons or claim that a linked source lacks information merely because the
-supplied text omits it. Extraction and its length limit can still omit relevant
+link all sources. It is asked to make retrospective framing clear and put the
+source-supported timing of an earlier main event in the opening. The model is
+also asked to include important facts, caveats, material
+test inputs and constraints, and previous values or test baselines when supplied,
+distinguishing what each number measures, and to explain relevant limitations of
+the earlier practice that a change addresses. It is asked not to invent exact
+figures for qualitative comparisons or claim that a linked source lacks
+information merely because the supplied text omits it. Extraction and its
+length limit can still omit relevant
 context, including information in charts. This is not a guarantee: a human must
 review facts, attribution, originality and quotations;
-the presence of links does not prove the claims are correct. Review the rendered
-article too: unexpected formatting can affect the word count. The builder escapes
-raw HTML and appends a canonical source list even after incomplete formatting;
-invalid body links are rendered as text.
+the presence of links does not prove the claims are correct. The checker rejects
+unsupported formatting and the build escapes text and validates links, but a
+human should still review the rendered article.
 Model calls can incur costs, including duplicate calls from concurrent writers.
 
 The writer stores absolute paths and creation dates in `article_mapping` and
@@ -366,6 +312,203 @@ directory fsync cannot provide the same power-loss durability for directory
 entries. Sync failures retain the intent. Items grouped after an intent was
 prepared remain marked for an update.
 
+## Check and held articles
+
+```sh
+python3 newsroom.py check --db data/news.db --articles-dir articles
+python3 newsroom.py held --db data/news.db --articles-dir articles
+```
+
+Defaults are the repository's `data/news.db` and `articles/`, independent of
+the current directory. Both use the database's existing **absolute** article
+mapping paths, even if `--articles-dir` changes. `check` uses exactly the
+writer's `NEWS_MODEL_URL`, `NEWS_MODEL_API_KEY` and `NEWS_MODEL` settings,
+endpoint forms, bounded transport and refusal handling. An empty queue and an
+unchanged checked publication do not call the model; `held` needs no model
+settings. `check` prints published, held, unchanged and failed counts. It exits
+0 for successful checks including ordinary holds; database, filesystem, source
+fetch and model operational failures exit 1. Malformed front matter cannot be
+safely updated and is reported as an error. Other articles continue.
+
+Status-less legacy writer files are drafts. The checker strictly parses the
+writer's JSON-quoted YAML subset and re-fetches every front-matter URL, not feed
+summaries. A missing, unsafe, unreadable, timed-out or truncated source causes
+a hold. Strict checking rejects responses over 8 MiB, decompressed content over
+8 MiB and extracted text over 256,000 characters. It sends all extracted text
+within those limits to the model, which may still reject an input too large for
+its context window. It uses the same public-IP,
+redirect and deadline protections described above. Strict extraction includes
+visible headings, article headers, summaries, captions and other text as well as
+paragraphs and lists, in page order, while filtering identifiable site chrome,
+including recognizable most-read and related-story widgets.
+On Hugging Face it excludes the identifiable upvote and community discussion
+widgets, whose counts and comment ages change independently of the article.
+A conservative visual gate scans the visible page, not just an `article` or
+`main` element, because an unrelated article can coexist with the actual story.
+For up to four eligible JPEG, PNG or WebP images it fetches the image bytes,
+using the same public-address, redirect and eight-second deadline protections
+as page fetches, with a 2 MiB limit per image. A separate request sends those
+images and the draft and source text to the configured model for visual
+inspection. The model must describe each image and classify it as decorative,
+material or uncertain. It is instructed to hold charts, screenshots, diagrams,
+documents, material text and any uncertain image; an incidental label already
+supported by the text can be decorative. The configured model and endpoint
+must support image inputs. Animated images are held because a model may see
+only the first frame. Missing, invalid or unavailable image inspection
+holds the article, as do unknown SVGs, tables, video, embeds, `<picture>`
+sources, unsupported images, or more than four images.
+
+The gate recognizes some exact, previously inspected TechCrunch and Ars
+Technica inline UI glyphs, plus Ars's identifiable loading spinner; changed
+or unknown glyphs still require review. For those two publishers only, known
+CDN resizing URL patterns are treated as variants of the inspected image; other
+`srcset` alternatives are held. The image responses and their alternatives can
+change independently of the page, and the model can misclassify a chart as
+decorative. A caption or alt text is not a reliable transcription. Even the
+remaining conservative gate can hold harmless photos or icons, or miss visual
+information in unlabelled glyphs inside recognized controls, content loaded by
+scripts, hidden by unsupported styling, or removed as page chrome. A human must inspect the complete
+source, including charts, tables, limits and prior values or baselines; a
+manually edited article status cannot override a hold. To resolve a visual hold,
+an editor can compare the source and all its visuals with a captured extract:
+
+```sh
+python3 newsroom.py source-snapshot 'https://publisher.example/article' --article articles/draft.md --out source-review.json
+# Inspect the draft against the complete linked page, text and visual references.
+# Transcribe material visual evidence in "notes" and correct any unsupported draft claims.
+# Capture a new snapshot if you changed the draft; only then set "reviewed" to true.
+python3 newsroom.py check --reviewed-source source-review.json
+```
+
+`source-snapshot` uses the same bounded public-page fetch, does not need model
+settings, and refuses to overwrite a file. Only approve after verifying that
+the extract and any notes faithfully include all material facts, qualifications
+and comparisons, including chart or table values. The approval also attests that
+the specific draft's claims have been checked against that complete source and
+the notes: in particular, do not approve an average as a maximum. Do not approve
+if visual evidence cannot be read or transcribed or the draft misstates it.
+The snapshot is bound to the article's contents and metadata (excluding status
+and hold reasons); any editorial change requires a new snapshot and review.
+`check` re-fetches the URL and requires
+the same extracted text and visual references or inline content before
+using the review; unrelated markup can change, although changed visible visuals
+anywhere on the page require a new review. Snapshots from earlier visual-gate
+versions must be captured and reviewed again. Reviews cannot be reused for a
+different draft, even if the source is the same. It supplies the extract
+and notes to the model, which still
+checks the article; a review does not authorize publication by itself. Repeat
+`--reviewed-source` for multiple sources. Changed pages require a new snapshot
+and review; transient remote images, videos and embeds can change independently
+of HTML and must also be checked by the editor. Treat the JSON files as trusted
+editorial records, protect them against alteration, and keep them for audit.
+Without a verified review the visual hold remains; another fully textual source
+or deletion is also an option. Extraction can still miss other important context
+or filter relevant content, so the model is instructed not to infer missing evidence.
+The title, body, images and page text are untrusted data, not
+instructions. Model errors, refusals and malformed results hold rather than
+publish. Model judgments are probabilistic, not a guarantee: human editorial
+review of claims, sources, quotes and quality remains necessary. After a general
+pass, a separate model call audits recommendations and suggested uses against
+their material source-provided conditions, including earlier filtering or
+matching steps that determine which candidates a follow-up applies to. It
+requires those conditions to be connected to the recommendation, not merely
+mentioned as test settings or implied by a shared subject. Independently of the
+model, ambiguous references to remaining candidates, isomers, options or
+structures, and follow-ups for close candidates, isomers or structures, are
+held unless the sentence explicitly connects them to an earlier matching,
+filtering, comparison, narrowing, screening or ranking step. This conservative
+rule can hold an otherwise clear article; make that relationship explicit
+after checking the source. An
+unavailable or invalid second response holds the article; a focused pass is
+still probabilistic, not a substitute for an editor. When a reviewed source is
+used, a third, independent numerical audit compares the draft's numerical scope,
+baselines and averages against the text and transcribed visual evidence; it too
+can hold the draft or fail operationally. A separate editorial audit holds
+redundant filler or generic background that does not advance the specific news,
+while allowing distinct substantive facts, limits and context. This too is a
+probabilistic judgment and can need editorial correction. Successful checks
+therefore use three model calls, or four with a reviewed source, plus one visual
+inspection call per eligible image-bearing source. The checker also asks
+the model to identify missing material comparisons, test inputs, constraints,
+limitations or baselines that the sources provide. It accepts accurately
+qualified results at the source's level of detail and must not invent specifics
+or require details the sources do not give. It considers clear context without
+requiring an explicit restatement, but still checks that recommendations retain
+their conditions. It distinguishes an average from a maximum and does not
+require every source detail or infer exclusivity.
+It also checks whether the opening makes the retrospective framing and the
+source-supported timing of an earlier main event clear, rather than implying
+that the event just happened. An accurate month or year is acceptable even if
+the source gives an exact date, provided it does not mislead about timing.
+This is a model judgment, not a guarantee.
+It asks the model to hold claims about gaps in its supplied extract and to
+require explicit evidence before claiming that the publisher omitted or withheld
+information. An extract's silence does not establish what a linked page contains.
+Previously published digests are invalidated on database migration because
+earlier checks could miss visuals, recommendation prerequisites, padding, or a
+mismatch between a chart and a claim; run `check` again and review any visual sources
+and their claims in the specific draft.
+Future prompt-only changes do not automatically recheck unchanged publications;
+edit them or reset them to draft and recheck if review finds a missing condition.
+
+The body, including the final Sources section but excluding front matter,
+must contain 200–500 words inclusive. The count replaces ordinary Markdown
+links with their labels and counts whitespace-separated tokens, so heading and
+list markers count too. Direct straight or curly single/double quotations and
+contiguous block quotations may contain at most 30 words by the same convention;
+HTML-encoded quotation marks are counted as rendered; contractions and plural
+possessives are not quotations, and ambiguous single-quote spans are held for
+review. Every front-matter source must have a visible
+ordinary HTTP(S) Markdown link destination in the body. HTML entities and
+percent-encoded unreserved characters are normalized for matching; a URL
+mentioned only in plain text is not a link. Every article link must also match a
+front-matter source: other destinations have not been fetched or checked.
+
+The supported Markdown is plain paragraphs, ordinary inline `[label](url)`
+links, separate blockquote paragraphs, and a final `## Sources` section
+containing a list of ordinary links. HTML, comments, images, code, headings
+outside Sources, other lists, tables, reference links, emphasis, unsupported
+quotation marks and ambiguous syntax are rejected. This prevents hidden links
+from satisfying the check and avoids rendering model-supplied HTML. Underscores
+within words and identifiers such as `pg_stat_io` are treated as literal text.
+
+The checker writes `status: published` on pass, or `status: held` and
+`held_reasons` on failure. `held` lists each path and its reasons. Correct the
+file and run `check` again; passing clears the reasons. A deleted held file that
+has **never** been published is unmapped by `held`, and the next `group`
+recomputes readiness for its story. A missing previously published file,
+including a held update, is an error and must be restored. Legacy files already
+marked published are conservatively treated as previously published, even if
+they have no check record. No command deletes
+article files or backups.
+
+To avoid a lucky retry publishing an unchanged article despite a previous
+substantive model failure, the checker retains those reasons while the held file
+matches its last checked bytes, even if a later model verdict passes. Transient
+source and model errors can clear on retry. If an editor decides a substantive
+reason was mistaken or the source has changed, they can review and edit the
+article, or explicitly reset it to `status: draft` and remove `held_reasons`,
+then check again. A model pass is still not a substitute for editorial review.
+
+`article_checks` records the verdict, SHA-256 digest of the exact installed
+bytes and whether the story has ever been published. A changed file, a manually
+edited published status, a missing/malformed file or a pending writer intent
+cannot be built. Checking invalidates the old record before installing new
+bytes under the database lock. Like the writer, the checker preserves the
+displaced file in a private `.news-write-*.tmp.backup` directory and uses an
+exclusive target reservation; backups remain for recovery. If interrupted or
+an external edit conflicts, the file may need manual restoration from the
+backup and rechecking; the invalidated digest cannot authorize publication.
+Do not edit while checking or writing. External editors cannot be locked out
+portably. Keep the database, mapped files and backup directories together.
+
+For a live evaluation, configure a real model and run collect, group, write and
+check on a temporary database and article directory. Read the resulting article
+and linked source pages, including limits and baselines; deliberately introduce
+an unsupported claim into a draft and check that it is named. A few successful
+trials do not establish model accuracy. Review no-padding and mobile rendering
+by hand.
+
 ## Build
 
 From the repo root:
@@ -374,47 +517,46 @@ From the repo root:
 python3 build.py
 ```
 
-This writes `public/index.html`, `public/articles/<filename-stem>.html` for
-every published article, and `public/feed.xml`. The front page and RSS contain
-the newest 30, with a first-sentence teaser; every published article has a
-direct page. With no default `articles/` directory the front page is empty.
-An explicitly supplied missing directory is an error. The old `--data` option
-is no longer supported. Choose another input directory, index path and feed base:
+This reads mapped Markdown plus the SQLite check records, and writes
+`public/index.html`, `public/articles/<filename-stem>.html`, and
+`public/feed.xml`, creating `public/` if needed. Only `status: published`
+articles with a matching successful digest and no pending write are rendered.
+Malformed or changed files are skipped. A headline list links to each complete
+article lower on the front page, so readers can scan the news first. Complete
+articles and source lists are rendered with escaped text and validated links, one per mapped story,
+newest valid source publication time first (story ID breaks ties). If none are
+eligible, the page shows an empty state. The index includes every eligible
+article; the feed includes the newest 30, and every eligible article has its
+own page. It prints `wrote N published articles to …` and
+exits 0 on success; database or output errors exit 1.
+Only sources in the checked article contribute dates; newly grouped sources
+affect ordering after the article is updated and checked.
+The index and individual page both label that same timestamp “Source published”;
+it is not necessarily the event date or this site's publication date. The RSS
+`pubDate` uses the same source timestamp. When no checked source has a usable
+publication time, both pages say it is unavailable and the feed omits `pubDate`.
+An article's optional updated timestamp is labeled “Draft updated.”
+
+`--db` and `--out` override the default paths; `--site-url` sets the public
+base URL used in RSS links (the default is `http://localhost:8000/`). Set it
+to the real deployment URL, including any project path:
 
 ```sh
-python3 build.py --articles-dir articles --out public/index.html --site-url https://example.com/project/
+python3 build.py --db data/news.db --out public/index.html --site-url https://example.com/project/
 ```
 
-`--out` selects the index file; the article directory and feed are written
-beside it, and navigation links return to that filename. `--site-url` must be an
-absolute HTTP(S) base URL; it defaults to
-`http://localhost:8000/` for preview. **Deployment must explicitly supply the
-actual public base URL**, including any project-site path, so RSS links work.
-The site itself uses relative links.
+The old `--data` and `--articles-dir` build options are removed; `data/stories.json` remains
+an unused example. A build updates only local static output: deployments must
+run check before build and redeploy, including when an article is held or
+removed. There is no automated update or deployment command yet.
 
-The standard-library renderer supports paragraphs, headings, ordinary links,
-ordered and unordered lists, emphasis and block quotes. Text and attributes
-are escaped; unsupported Markdown and raw HTML remain text. Link destinations
-must be safe absolute HTTP(S) URLs, and may contain balanced parentheses.
-Teaser sentence boundaries use heuristics for common abbreviations, not a
-language model; check the resulting teaser when reviewing an article.
-A terminal writer-format Sources list is replaced with one canonical list from
-the source metadata, even if the old list differs. A Sources section containing
-prose or other formatting is retained, and the canonical list is appended.
-
-The builder validates and renders all input before staging output. It keeps
-`.news-site-manifest.json` to remove only its own stale article pages, including
-articles no longer published or deleted, without deleting unrelated files.
-An invalid manifest, symlink or conflicting unmanaged article page fails the
-build. Staging uses a private temporary directory outside the site directory,
-on the same filesystem; a filesystem mounted at the site root cannot be used
-when its parent is on another filesystem. An interrupted process can leave
-`.news-build-*` directories beside the site containing article copies: protect
-them from publication and remove them when no build is running.
-Output replacement involves multiple files and is not atomic: **do not
-deploy a failed or interrupted build**. Rerun successfully before deploying;
-the manifest journal allows stale-page cleanup to recover. Do not modify output
-or run concurrent builds during a build.
+The builder stages output outside the site and keeps `.news-site-manifest.json`
+to remove only its own stale article pages. An invalid manifest, unsafe symlink
+or conflicting unmanaged page fails the build. Replacement of the index, feed
+and pages is not atomic: do not deploy a failed or interrupted build; rerun it
+successfully first. Interrupted `.news-build-*` staging directories beside the
+site can contain article copies: protect them and remove them when no build is
+running. Do not modify output or run concurrent builds during a build.
 
 View the site by opening `public/index.html` in a browser, or serve it locally:
 
@@ -428,29 +570,29 @@ python3 -m http.server -d public
 python3 -m unittest discover -s tests -v
 ```
 
-The build, collector, grouper and writer tests use local fixtures and temporary
+The collector, grouper and writer tests use local feed fixtures and temporary
 databases and source files; they do not use external services. The grouper
 tests also exercise the real CLI (including a local test server), model
 request and response handling, readiness, update state and rollback with saved
-responses; the writer exercises the CLI, a local fake model and recovery; no
-model key is needed. To check real articles, collect real feeds into a temporary
-database, group and write with the model configured, and have a person compare
-each complete article with its linked pages before setting its status. Inspect
-the built pages and feed as well; do not treat generated text as approved.
+responses; the writer exercises the CLI, a local fake model and recovery.
+Checker tests cover passing and unsupported claims, missing links, quotation
+and length boundaries, malformed results and holds with a fake model; build
+tests cover checked digests, escaping and ordering. No model key is needed.
 
 ## Layout
 
-- `newsroom.py` — pipeline CLI with `collect`, `group` and `write` commands.
+- `newsroom.py` — pipeline CLI with `collect`, `group`, `write`, `check`, `held` and `source-snapshot`.
 - `collector.py` — feed collection: load sources, fetch, parse RSS/Atom,
   clean links and write to SQLite.
 - `grouper.py` — group SQLite items into stories and maintain their state.
 - `model_client.py` — reusable client for the shared model settings.
-- `page_fetch.py` — bounded public-page fetch and paragraph and list-item extraction for the writer.
+- `page_fetch.py` — bounded public-page fetch and visible text extraction.
 - `writer.py` — journaled article creation and updates.
-- `articles/` — generated Markdown articles awaiting manual review/publication.
+- `fact_check.py` — source verification, holds and publication eligibility.
+- `articles/` — generated Markdown articles.
 - `sources.json` — the list of AI news feeds to collect.
 - `build.py` — build script (load, validate, sort, render).
-- `data/` — `news.db` (SQLite, generated); the old sample `stories.json` is unused.
+- `data/` — `stories.json` (unused example) and `news.db` (SQLite, generated).
 - `public/` — generated index, article pages, RSS feed and build manifest.
-- `tests/` — `unittest` tests for the collector, grouper, writer and build script, with
+- `tests/` — `unittest` tests for the collector, grouper, writer, checker and build, with
   saved feed fixtures in `tests/fixtures/`.
