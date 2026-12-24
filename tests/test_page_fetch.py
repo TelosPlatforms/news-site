@@ -260,6 +260,27 @@ class PageFetchTests(unittest.TestCase):
                     '<img alt="" src="/unknown.png">')
         self.assertEqual([record[0][1] for record in parser.visuals], ["svg", "svg", "img"])
 
+    def test_ars_section_badges_do_not_hide_other_visuals(self):
+        for glyph in ("section-science", "section-tech-policy"):
+            with self.subTest(glyph=glyph):
+                parser = page_fetch.Visuals("arstechnica.com")
+                parser.feed('<div class="upper-deck"><span class="upper-deck__icon">'
+                            f'<svg><path id="{glyph}"></path></svg></span></div>'
+                            '<img src="https://cdn.arstechnica.net/photo.jpg">'
+                            '<svg aria-label="chart"><path d="bars"></path></svg>')
+                self.assertEqual([v[0][1] for v in parser.visuals], ["img", "svg"])
+                self.assertIsNone(page_fetch.decorative_images(parser.visuals, "https://arstechnica.com/story"))
+                self.assertEqual(page_fetch.decorative_images(parser.visuals[:1], "https://arstechnica.com/story"),
+                                 ["https://cdn.arstechnica.net/photo.jpg"])
+        for publisher, markup in [
+            ("example.com", '<div class="upper-deck"><span class="upper-deck__icon"><svg></svg></span></div>'),
+            ("arstechnica.com", '<span class="upper-deck__icon"><svg></svg></span>'),
+            ("arstechnica.com", '<div class="upper-deck"><span class="upper-deck__icon"><svg aria-label="chart"></svg></span></div>'),
+        ]:
+            parser = page_fetch.Visuals(publisher)
+            parser.feed(markup)
+            self.assertEqual([v[0][1] for v in parser.visuals], ["svg"])
+
     def test_visual_inspection_rejects_unknown_variants_and_non_raster_material(self):
         def visuals(text):
             parser = page_fetch.Visuals()

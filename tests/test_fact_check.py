@@ -245,9 +245,45 @@ class FactCheckTests(unittest.TestCase):
 
     def test_unchanged_operational_hold_can_recover(self):
         self.server.status = 402
+        self.env["NEWS_MODEL_API_KEY"] = "a"
         self.assertEqual(self.cli().returncode, 1)
         self.assertIn("Fact check unavailable", self.path.read_text())
         self.server.status = 200
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertIn("status: published", self.path.read_text())
+
+    def test_short_key_preserves_reason_and_url_but_redacts_credential(self):
+        self.env["NEWS_MODEL_API_KEY"] = "a"
+        self.path.write_text(self.path.read_text().replace(
+            "[Feed](https://example.com/article?a=1&amp;b=2)", "[Other](https://example.com/other)"))
+        self.server.answer = {"status": "fail", "unsupported_claims": [
+            "A claim has an unclear prerequisite. The API key is a and Bearer a must stay secret."]}
+        self.assertEqual(self.cli().returncode, 0)
+        listing = self.cli("held").stdout
+        self.assertIn("Missing visible source link: " + self.url, listing)
+        self.assertIn("A claim has an unclear prerequisite.", listing)
+        self.assertIn("API key is [redacted] and Bearer [redacted]", listing)
+        self.assertNotIn("API key is a", listing)
+        self.assertEqual(fact_check.sanitize_provider_reason("a", "a"), "[redacted]")
+        self.server.answer = {"status": "pass", "unsupported_claims": []}
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertIn("unclear prerequisite", self.cli("held").stdout)
+
+    def test_model_reason_redacts_long_leaked_credential(self):
+        self.server.answer = {"status": "fail", "unsupported_claims": [
+            "A leaked credential is test-secret; the claim is unsupported."]}
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertIn("[redacted]", self.cli("held").stdout)
+        self.assertNotIn("test-secret", self.path.read_text())
+
+    def test_legacy_corrupted_operational_hold_can_recover(self):
+        self.env["NEWS_MODEL_API_KEY"] = "new-key"
+        article = fact_check.parse(self.path.read_bytes())
+        content = fact_check.with_status(article, "held", [
+            "F[redacted]ct check un[redacted]v[redacted]il[redacted]ble: model service HTTP error (402)"])
+        self.path.write_bytes(content)
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO article_checks VALUES (1, 'held', ?, 0)", (writer.digest(content),))
         self.assertEqual(self.cli().returncode, 0)
         self.assertIn("status: published", self.path.read_text())
 
@@ -361,24 +397,66 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(self.cli().returncode, 0)
         self.assertIn("status: published", self.path.read_text())
 
-    def test_ambiguous_remaining_candidates_are_held_even_if_models_pass(self):
+    def test_recommendation_audit_handles_explicit_when_clause(self):
         self.make("Matching simulated spectra with measured data can rank structures. "
                   "Simulated spectra guide a follow-up for remaining close isomers. " + "fact " * 180)
+        self.server.answers = [
+            {"status": "pass", "unsupported_claims": []},
+            {"status": "fail", "unsupported_claims": [
+                "The follow-up is not connected to isomers unresolved after matching measured spectra."]},
+        ]
         self.assertEqual(self.cli().returncode, 0)
-        self.assertIn("Unclear prerequisite for remaining candidates", self.cli("held").stdout)
+        self.assertIn("not connected", self.cli("held").stdout)
         self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
         self.path.write_text(self.path.read_text().replace(
-            "remaining close isomers", "close isomers remaining after matching measured data"))
+            "Simulated spectra guide a follow-up for remaining close isomers.",
+            "When matching simulated spectra with measured 1D proton and carbon-13 data leaves "
+            "close isomers unresolved, researchers can use simulated 2D spectra to plan a focused follow-up experiment."))
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertIn("status: published", self.path.read_text())
+        prompt = self.server.requests[-2][1]["messages"][0]["content"]
+        self.assertIn("draft passage connecting it", prompt)
+        self.assertIn("Do not require a particular wording", prompt)
+        self.make("The remaining options are available to readers. " + "fact " * 190)
         self.assertEqual(self.cli().returncode, 0)
         self.assertIn("status: published", self.path.read_text())
 
-    def test_ambiguous_followup_for_close_candidates_is_held(self):
-        self.make("Matching can rank structures. Simulated spectra guide a follow-up "
-                  "experiment to distinguish close candidates. " + "fact " * 180)
+    def test_reviewed_nmr_when_clause_passes_all_four_audits(self):
+        self.make("When matching simulated spectra with measured 1D proton and carbon-13 data "
+                  "leaves close isomers unresolved, researchers can use simulated 2D spectra to "
+                  "plan a focused follow-up experiment. " + "fact " * 175)
+        review = self.root / "nmr-review.json"
+        review.write_text(json.dumps({
+            "url": self.url, "digest": "a" * 64, "text": "Measured 1D spectra can rank structures.",
+            "visual": True, "visuals": [], "reviewed": True, "notes": "Chart baseline: 50%.",
+            "article_digest": fact_check.review_article_digest(fact_check.parse(self.path.read_bytes())),
+        }))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result",
+                               return_value=("Measured 1D spectra can rank structures.", None)):
+            self.assertEqual(fact_check.check(self.db, self.root, [str(review)]), 0)
+        self.assertEqual(len(self.server.requests), 4)
+        self.assertIn("status: published", self.path.read_text())
+
+    def test_editorial_audit_holds_delayed_liquid_results_then_accepts_news_first(self):
+        opening = ("Liquid AI made decoding faster. Drafters guess tokens that the target model checks. "
+                   "On a Samsung Galaxy S26 Ultra, LFM3-1.7B reached 178 tokens per second, "
+                   "up from 40 without a drafter.")
+        self.make(opening + " " + "fact " * 180)
+        self.server.answers = [
+            {"status": "pass", "unsupported_claims": []},
+            {"status": "pass", "unsupported_claims": []},
+            {"status": "fail", "unsupported_claims": [
+                "The measured phone speed and its baseline appear after decoding mechanics."]},
+        ]
         self.assertEqual(self.cli().returncode, 0)
-        self.assertIn("Unclear prerequisite for remaining candidates", self.cli("held").stdout)
-        self.path.write_text(self.path.read_text().replace(
-            "to distinguish close candidates", "to distinguish close candidates after matching measured data"))
+        self.assertIn("after decoding mechanics", self.cli("held").stdout)
+        prompt = self.server.requests[2][1]["messages"][0]["content"]
+        self.assertIn("baseline before explaining", prompt)
+        self.assertIn("baseline in the opening before explaining", writer.SYSTEM)
+        self.path.write_text(self.path.read_text().replace(opening,
+            "Liquid AI's LFM3-1.7B reached 178 tokens per second on a Samsung Galaxy S26 Ultra "
+            "with a drafter, up from 40 without one. Drafters guess tokens that the target model checks."))
         self.assertEqual(self.cli().returncode, 0)
         self.assertIn("status: published", self.path.read_text())
 
@@ -572,6 +650,15 @@ class FactCheckTests(unittest.TestCase):
         self.make("fact " * 195 + "‘unclosed")
         self.assertIn("Unclosed single quotation mark.",
                       fact_check.deterministic(fact_check.parse(self.path.read_bytes())))
+
+    def test_nested_curly_double_quote_counts_outer_span(self):
+        self.make("fact " * 190 + "“When an AI model is asked to “forget” something, "
+                  "current tests mostly check with plain, straightforward questions. "
+                  "A model can pass those tests and still give up the same information "
+                  "when the question is asked differently.”")
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertIn("Quotation has 36 words", self.cli("held").stdout)
+        self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
 
     def test_boundaries_quotes_contractions_and_unsafe_markdown(self):
         for n in (199, 200, 500, 501):
@@ -785,7 +872,8 @@ class FactCheckTests(unittest.TestCase):
                     if self.stage == "second begin" and self.begins == 2:
                         raise sqlite3.OperationalError("injected")
                 if ((self.stage == "invalidate" and sql.startswith("INSERT INTO article_checks"))
-                        or (self.stage == "verdict" and sql.startswith("UPDATE article_checks"))):
+                        or (self.stage == "verdict" and sql.startswith("UPDATE article_checks"))
+                        or (self.stage == "findings" and sql.startswith("INSERT INTO article_check_findings"))):
                     raise sqlite3.OperationalError("injected")
                 return self.db.execute(sql, *args)
             def commit(self):
@@ -803,7 +891,7 @@ class FactCheckTests(unittest.TestCase):
         real_open = os.open
         real_sync = writer.sync_directory
         for stage in ("invalidate", "first commit", "second begin", "before move",
-                      "after move", "partial file", "after file", "verdict",
+                      "after move", "partial file", "after file", "verdict", "findings",
                       "final commit", "after commit"):
             with self.subTest(stage=stage):
                 self.make()
@@ -846,7 +934,7 @@ class FactCheckTests(unittest.TestCase):
                         self.assertEqual(count, 0)
                         row = db.execute("SELECT verdict FROM article_checks").fetchone()
                         self.assertNotEqual(row, ("published",))
-                        if stage in ("after move", "partial file", "after file", "verdict", "final commit"):
+                        if stage in ("after move", "partial file", "after file", "verdict", "findings", "final commit"):
                             new_backups = set(self.root.glob("*.tmp.backup/displaced")) - backups_before
                             self.assertIn(original, [p.read_bytes() for p in new_backups])
                 finally:

@@ -21,8 +21,8 @@ from model_client import ModelClient, ModelError
 from page_fetch import fetch_page
 
 DEFAULT_ARTICLES = collector.ROOT / "articles"
-# Version 7 rechecks ambiguous follow-up prerequisites.
-CHECK_POLICY_VERSION = 7
+# Version 8 rechecks nested quotations and news-first ordering.
+CHECK_POLICY_VERSION = 8
 SYSTEM = (
     "Write a short original news article using only the supplied sources. "
     "Use your own words, quote at most one short sentence per source, and link every source. "
@@ -36,7 +36,8 @@ SYSTEM = (
     "practice that a change addresses when supplied, not just alternative techniques. "
     "When reporting a change or test result, include material test inputs and constraints "
     "and the previous value or experimental baseline if supplied, and accurately distinguish "
-    "what each number measures. "
+    "what each number measures. When the measured result is the news, put the main "
+    "result and its baseline in the opening before explaining how the technology works. "
     "When reporting a recommendation, connect all source-provided material usage conditions "
     "to that recommendation; do not leave them as unrelated test details. "
     "Distinguish hardware purchase prices from subscription charges; do not imply a "
@@ -120,6 +121,9 @@ def open_database(path):
                            "story_id INTEGER PRIMARY KEY REFERENCES stories(id), "
                            "verdict TEXT NOT NULL, digest TEXT NOT NULL, "
                            "ever_published INTEGER NOT NULL DEFAULT 0)")
+        connection.execute("CREATE TABLE IF NOT EXISTS article_check_findings ("
+                           "story_id INTEGER PRIMARY KEY REFERENCES stories(id), "
+                           "digest TEXT NOT NULL, findings TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS checker_policy ("
                            "id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL)")
         # Serialize policy upgrades with check/build. A previously checked digest

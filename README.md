@@ -359,8 +359,10 @@ holds the article, as do unknown SVGs, tables, video, embeds, `<picture>`
 sources, unsupported images, or more than four images.
 
 The gate recognizes some exact, previously inspected TechCrunch and Ars
-Technica inline UI glyphs, plus Ars's identifiable loading spinner; changed
-or unknown glyphs still require review. For those two publishers only, known
+Technica inline UI glyphs, plus Ars's identifiable loading spinner. Ars section
+badges are recognized by the `upper-deck` and `upper-deck__icon` context rather
+than a list of glyph designs; SVGs labelled as charts or other data graphics
+are not exempt. Other changed or unknown glyphs still require review. For those two publishers only, known
 CDN resizing URL patterns are treated as variants of the inspected image; other
 `srcset` alternatives are held. The image responses and their alternatives can
 change independently of the page, and the model can misclassify a chart as
@@ -412,20 +414,18 @@ pass, a separate model call audits recommendations and suggested uses against
 their material source-provided conditions, including earlier filtering or
 matching steps that determine which candidates a follow-up applies to. It
 requires those conditions to be connected to the recommendation, not merely
-mentioned as test settings or implied by a shared subject. Independently of the
-model, ambiguous references to remaining candidates, isomers, options or
-structures, and follow-ups for close candidates, isomers or structures, are
-held unless the sentence explicitly connects them to an earlier matching,
-filtering, comparison, narrowing, screening or ranking step. This conservative
-rule can hold an otherwise clear article; make that relationship explicit
-after checking the source. An
+mentioned as test settings or implied by a shared subject. The audit identifies
+the source condition and the passage connecting it to the advice, holding a
+missing or unclear connection without requiring a particular wording. An
 unavailable or invalid second response holds the article; a focused pass is
 still probabilistic, not a substitute for an editor. When a reviewed source is
 used, a third, independent numerical audit compares the draft's numerical scope,
 baselines and averages against the text and transcribed visual evidence; it too
 can hold the draft or fail operationally. A separate editorial audit holds
 redundant filler or generic background that does not advance the specific news,
-while allowing distinct substantive facts, limits and context. This too is a
+while allowing distinct substantive facts, limits and context. When a measured
+result is the news, it also checks that the opening gives the main result and its
+source-provided baseline before explaining the mechanics. This too is a
 probabilistic judgment and can need editorial correction. Successful checks
 therefore use three model calls, or four with a reviewed source, plus one visual
 inspection call per eligible image-bearing source. The checker also asks
@@ -445,8 +445,8 @@ It asks the model to hold claims about gaps in its supplied extract and to
 require explicit evidence before claiming that the publisher omitted or withheld
 information. An extract's silence does not establish what a linked page contains.
 Previously published digests are invalidated on database migration because
-earlier checks could miss visuals, recommendation prerequisites, padding, or a
-mismatch between a chart and a claim; run `check` again and review any visual sources
+earlier checks could miss visuals, recommendation prerequisites, nested quotations,
+news-first ordering, padding, or a mismatch between a chart and a claim; run `check` again and review any visual sources
 and their claims in the specific draft.
 Future prompt-only changes do not automatically recheck unchanged publications;
 edit them or reset them to draft and recheck if review finds a missing condition.
@@ -457,7 +457,8 @@ links with their labels and counts whitespace-separated tokens, so heading and
 list markers count too. Direct straight or curly single/double quotations and
 contiguous block quotations may contain at most 30 words by the same convention;
 HTML-encoded quotation marks are counted as rendered; contractions and plural
-possessives are not quotations, and ambiguous single-quote spans are held for
+possessives are not quotations, nested double quotations are counted as complete
+enclosing spans, and ambiguous quote spans are held for
 review. Every front-matter source must have a visible
 ordinary HTTP(S) Markdown link destination in the body. HTML entities and
 percent-encoded unreserved characters are normalized for matching; a URL
@@ -485,10 +486,17 @@ article files or backups.
 To avoid a lucky retry publishing an unchanged article despite a previous
 substantive model failure, the checker retains those reasons while the held file
 matches its last checked bytes, even if a later model verdict passes. Transient
-source and model errors can clear on retry. If an editor decides a substantive
+source and model errors can clear on retry. Typed model findings are stored
+separately against the held-file digest, rather than classifying retryability
+from the displayed error message. If an editor decides a substantive
 reason was mistaken or the source has changed, they can review and edit the
 article, or explicitly reset it to `status: draft` and remove `held_reasons`,
 then check again. A model pass is still not a substitute for editorial review.
+Provider findings are sanitized when received: long credentials and explicitly
+labelled short credentials are redacted, without replacing ordinary short words
+or characters in URLs. An unlabelled one-character secret in ordinary prose is
+indistinguishable from that character; use a long random API key and do not
+include credentials in article or source text.
 
 `article_checks` records the verdict, SHA-256 digest of the exact installed
 bytes and whether the story has ever been published. A changed file, a manually

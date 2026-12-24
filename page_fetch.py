@@ -32,7 +32,6 @@ UI_GLYPHS = {
         "6e8feca332080d12f3356053b6e25c5aad223ec730753496278498b7836a1a27",
     },
     "arstechnica.com": {
-        "365850a86760c75fdcf601295959f50adfe58b4d31d434fddcdd13c35dce4ad4",
         "6eb54c4af54ada77f768d25ebb32d7b1ee74f70a5ac54dea6cdfd072e0ae078b",
         "0a7118e7cf845f71ec7c312295bce30ffed0377c68253bc777a3e612f1a3d915",
         "613865dc454b7d90268822d13138acc6565f198ba5dc7cfd671e2d3764487d82",
@@ -229,6 +228,7 @@ class Visuals(HTMLParser):
         self.capture_depth = 0
         self.publisher = publisher
         self.control_buttons = []
+        self.ancestors = []
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -259,9 +259,16 @@ class Visuals(HTMLParser):
             label = (attrs.get("aria-label") or "").strip().lower()
             self.control_buttons.append(bool(re.fullmatch(
                 r"(?:open |close )?(?:text settings(?: dropdown)?|search|menu|share)", label)))
+        # Ars's section badge sits directly inside the upper-deck navigation
+        # label. Do not exempt other SVGs, even if they use icon-like classes.
+        badge = (self.publisher == "arstechnica.com" and len(self.ancestors) >= 2
+                 and self.ancestors[-1][0] == "span"
+                 and "upper-deck__icon" in self.ancestors[-1][1]
+                 and self.ancestors[-2][0] == "div"
+                 and "upper-deck" in self.ancestors[-2][1])
         # Recognizable interface controls contain glyphs, not article evidence.
         # Unknown buttons and explicitly labelled charts remain subject to review.
-        if (tag == "svg" and any(self.control_buttons) and
+        if (tag == "svg" and (badge or any(self.control_buttons)) and
                 not re.search(r"chart|graph|plot|data|diagram", " ".join(
                     attrs.get(k) or "" for k in ("class", "id", "aria-label", "role")), re.I)):
             self.hidden_tag, self.hidden_depth = tag, 1
@@ -276,6 +283,9 @@ class Visuals(HTMLParser):
             self.visuals.append(record)
             if tag not in VOID_TAGS:
                 self.capture, self.capture_depth = record, 1
+            return
+        if tag not in VOID_TAGS:
+            self.ancestors.append((tag, (attrs.get("class") or "").split()))
 
     def handle_endtag(self, tag):
         if self.capture is not None:
@@ -297,6 +307,10 @@ class Visuals(HTMLParser):
                 self.control_buttons.pop()
         if tag == "picture":
             self.picture_depth = max(0, self.picture_depth - 1)
+        for i in range(len(self.ancestors) - 1, -1, -1):
+            if self.ancestors[i][0] == tag:
+                del self.ancestors[i:]
+                break
 
     def handle_data(self, data):
         if self.capture is not None:
