@@ -1,170 +1,535 @@
-"""Build a static news front page from a JSON list of stories.
-
-Standard library only. Run from the repo root with ``python3 build.py``.
-"""
-
+"""Build published Markdown articles into a static site, using only the stdlib."""
 from __future__ import annotations
 
 import argparse
 import html
 import json
+import os
+import re
 import sys
-from datetime import datetime, timezone
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, time, timezone
+from email.utils import format_datetime
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_DATA = ROOT / "data" / "stories.json"
+DEFAULT_ARTICLES = ROOT / "articles"
 DEFAULT_OUT = ROOT / "public" / "index.html"
-
-REQUIRED_FIELDS = ("title", "source", "link", "published", "summary")
-
-
-class StoryError(ValueError):
-    """A story is missing or has an invalid field."""
+DEFAULT_SITE = "http://localhost:8000/"
+MANIFEST = ".news-site-manifest.json"
+SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]*(.*))?\Z")
 
 
-def _require_string(story: Any, field: str, position: int) -> str:
-    if not isinstance(story, dict):
-        raise StoryError(f"story {position}: expected an object")
-    value = story.get(field)
-    if not isinstance(value, str) or not value.strip():
-        raise StoryError(f'story {position}: missing field "{field}"')
+class BuildError(ValueError):
+    """Invalid article, output, or site configuration."""
+
+
+def scalar(value):
+    """Parse the supported YAML subset: JSON strings, null, or plain scalars."""
+    value = value.strip()
+    if not value or value == "null" or value == "~":
+        return None
+    if value.startswith('"'):
+        try:
+            result = json.loads(value)
+        except (ValueError, RecursionError):
+            raise BuildError("invalid quoted scalar") from None
+        if not isinstance(result, str):
+            raise BuildError("expected a string")
+        return result
+    # Do not guess at unsupported YAML syntax or comments.
+    if (value[0] in "'[{&*!|>@`" or " #" in value or
+            re.search(r":\s", value) or any(ord(c) < 32 for c in value)):
+        raise BuildError("unsupported or ambiguous scalar")
     return value
 
 
-def _parse_published(value: str, position: int) -> datetime:
+def parse_front_matter(text):
+    """Parse top-level scalar keys and an indented sources list, not general YAML."""
+    lines = text.splitlines()
+    if not lines or lines[0] != "---":
+        raise BuildError("missing front matter")
     try:
-        parsed = datetime.fromisoformat(value)
+        end = lines.index("---", 1)
     except ValueError:
-        raise StoryError(
-            f'story {position}: invalid "published" value (expected ISO 8601 with a timezone)'
-        ) from None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise StoryError(
-            f'story {position}: "published" must include a timezone'
-        )
-    return parsed
+        raise BuildError("unclosed front matter") from None
+    fields = {}
+    i = 1
+    while i < end:
+        line = lines[i]
+        i += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = KEY.fullmatch(line)
+        if not match:
+            raise BuildError("invalid front matter line")
+        key, raw = match.groups()
+        if key in fields:
+            raise BuildError(f"duplicate key: {key}")
+        raw = raw or ""
+        if key == "sources" and not raw.strip():
+            sources = []
+            while i < end and (not lines[i].strip() or lines[i][0].isspace()):
+                line = lines[i]
+                i += 1
+                if not line.strip():
+                    continue
+                m = re.fullmatch(r"  - ([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)", line)
+                if m:
+                    sources.append({m[1]: scalar(m[2])})
+                    continue
+                m = re.fullmatch(r"    ([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)", line)
+                if not m or not sources or m[1] in sources[-1]:
+                    raise BuildError("invalid or duplicate source field")
+                sources[-1][m[1]] = scalar(m[2])
+            fields[key] = sources
+        elif not raw.strip() and key not in ("status", "title", "date", "updated", "published_at"):
+            # Unknown structured metadata is ignored, but cannot introduce top-level keys.
+            fields[key] = None
+            while i < end and (not lines[i].strip() or lines[i][0].isspace()):
+                i += 1
+        else:
+            fields[key] = scalar(raw)
+    return fields, "\n".join(lines[end + 1:]).strip()
 
 
-def load_stories(path: str | Path) -> list[dict]:
-    """Read and validate stories from ``path``.
-
-    Raises :class:`StoryError` for invalid data and ``json.JSONDecodeError``
-    for malformed JSON.
-    """
-    with open(path, "r", encoding="utf-8") as handle:
-        raw = json.load(handle)
-
-    if not isinstance(raw, list):
-        raise StoryError("top-level value must be a list of stories")
-
-    stories: list[dict] = []
-    # 1-based position for human-readable error messages.
-    for position, item in enumerate(raw, start=1):
-        title = _require_string(item, "title", position)
-        source = _require_string(item, "source", position)
-        link = _require_string(item, "link", position)
-        published = _require_string(item, "published", position)
-        summary = _require_string(item, "summary", position)
-
-        if not (link.startswith("http://") or link.startswith("https://")):
-            raise StoryError(
-                f'story {position}: "link" must start with http:// or https://'
-            )
-
-        stories.append(
-            {
-                "title": title,
-                "source": source,
-                "link": link,
-                "published": published,
-                "summary": summary,
-                "_datetime": _parse_published(published, position),
-            }
-        )
-    return stories
+def valid_url(value):
+    """Validate decoded destinations, rejecting controls, credentials and malformed hosts."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        decoded = unquote(value)
+        if (any(ord(c) <= 32 or 127 <= ord(c) <= 159 for c in value)
+                or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in decoded)
+                or "\\" in decoded or re.search(r"%(?![0-9A-Fa-f]{2})", value)):
+            return False
+        parts = urlsplit(value)
+        host = parts.hostname
+        if (parts.scheme.lower() not in ("http", "https") or not host
+                or parts.username is not None or parts.password is not None
+                or parts.port == 0 or any(c in host for c in '<>"\'()%')):
+            return False
+        host.encode("idna")
+        return True
+    except (ValueError, UnicodeError):
+        return False
 
 
-def sort_stories(stories: list[dict]) -> list[dict]:
-    """Return ``stories`` sorted by published datetime, newest first."""
-    return sorted(stories, key=lambda story: story["_datetime"], reverse=True)
+def site_url(value):
+    if not valid_url(value):
+        raise BuildError("site URL must be an absolute HTTP(S) base URL")
+    parts = urlsplit(value)
+    if parts.query or parts.fragment:
+        raise BuildError("site URL must not contain a query or fragment")
+    return value.rstrip("/") + "/"
 
 
-def _display_time(parsed: datetime) -> str:
-    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+def parse_date(value, field, date_only=True):
+    if not isinstance(value, str):
+        raise BuildError(f"missing or invalid {field}")
+    try:
+        if date_only and re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+            return datetime.combine(date.fromisoformat(value), time.min, timezone.utc)
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if result.tzinfo is None or result.utcoffset() is None:
+            raise ValueError
+        return result.astimezone(timezone.utc)
+    except ValueError:
+        raise BuildError(f"invalid {field} (expected ISO 8601 with timezone)") from None
 
 
-def render_page(stories: list[dict]) -> str:
-    """Return the complete HTML page for already-sorted ``stories``."""
-    articles = []
-    for story in stories:
-        title = html.escape(story["title"], quote=True)
-        source = html.escape(story["source"], quote=True)
-        link = html.escape(story["link"], quote=True)
-        summary = html.escape(story["summary"], quote=True)
-        published = story["_datetime"]
-        iso = html.escape(published.isoformat(), quote=True)
-        display = html.escape(_display_time(published), quote=True)
-        articles.append(
-            f"""      <article class="story">
-        <h2><a href="{link}">{title}</a></h2>
-        <p class="meta"><span class="source">{source}</span> \u00b7 <time datetime="{iso}">{display}</time></p>
-        <p class="summary">{summary}</p>
-      </article>"""
-        )
+def unescape_md(text):
+    return html.unescape(re.sub(r"\\([\\`*{}\[\]()#+.!_\-])", r"\1", text))
 
-    if articles:
-        body = "\n".join(articles)
-    else:
-        body = '      <p class="empty">No stories yet.</p>'
 
+# Escaped characters and entities are consumed before Markdown punctuation.
+LINK_START = re.compile(r"\[((?:\\.|[^\]\\\n])*)\]\(")
+TOKEN = re.compile(r"\\([\\`*{}\[\]()#+.!_\-])|(&#(?:x[0-9a-fA-F]+|\d+);|&[A-Za-z][A-Za-z0-9]+;)")
+
+
+def link_at(text, start=0):
+    """Read an ordinary link, including escaped and balanced parentheses."""
+    match = LINK_START.match(text, start)
+    if not match:
+        return None
+    begin = match.end()
+    depth = 0
+    i = begin
+    while i < len(text):
+        char = text[i]
+        if char.isspace():
+            return None
+        if char == "\\":
+            if i + 1 >= len(text) or text[i + 1].isspace():
+                return None
+            i += 2
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return match[1], text[begin:i], i + 1
+            depth -= 1
+        i += 1
+    return None
+
+
+def inline(text):
+    out = []
+    i = 0
+    while i < len(text):
+        m = TOKEN.match(text, i)
+        if m:
+            out.append(html.escape(m[1] if m[1] is not None else html.unescape(m[2])))
+            i = m.end()
+            continue
+        link = link_at(text, i)
+        if link:
+            label_text, target, end = link
+            destination = unescape_md(target)
+            label = inline(label_text)
+            if valid_url(destination):
+                out.append(f'<a href="{html.escape(destination, quote=True)}">{label}</a>')
+            else:
+                out.append(html.escape(unescape_md(text[i:end])))
+            i = end
+            continue
+        # Simple emphasis, deliberately leaving unclosed punctuation visible.
+        marker = next((x for x in ("**", "__", "*", "_") if text.startswith(x, i)), None)
+        if marker:
+            if marker[0] == "_" and i and text[i - 1].isalnum():
+                out.append(marker)
+                i += len(marker)
+                continue
+            end = text.find(marker, i + len(marker))
+            while end != -1:
+                # Escaped delimiters and underscores within words cannot close emphasis.
+                backslashes = len(text[:end]) - len(text[:end].rstrip("\\"))
+                if not (backslashes % 2 or
+                        (marker[0] == "_" and end + len(marker) < len(text) and
+                         text[end + len(marker)].isalnum())):
+                    break
+                end = text.find(marker, end + len(marker))
+            if end > i + len(marker) and not text[i + len(marker)].isspace():
+                tag = "strong" if len(marker) == 2 else "em"
+                out.append(f"<{tag}>{inline(text[i + len(marker):end])}</{tag}>")
+                i = end + len(marker)
+                continue
+        out.append(html.escape(text[i]))
+        i += 1
+    return "".join(out)
+
+
+def markdown(text):
+    lines = text.splitlines()
+    result = []
+    i = 0
+
+    def kind(line):
+        if re.match(r"^#{1,6}\s+", line):
+            return "heading"
+        if re.match(r"^\s*>", line):
+            return "quote"
+        if re.match(r"^\s*[-+*]\s+", line):
+            return "ul"
+        if re.match(r"^\s*\d+[.)]\s+", line):
+            return "ol"
+        return "paragraph"
+
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        current = kind(line)
+        if current == "heading":
+            m = re.match(r"^(#{1,6})\s+(.*)", line)
+            level = len(m[1])
+            result.append(f"<h{level}>{inline(m[2])}</h{level}>")
+            i += 1
+        elif current == "quote":
+            group = []
+            while i < len(lines) and kind(lines[i]) == "quote":
+                group.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                i += 1
+            result.append("<blockquote>" + markdown("\n".join(group)) + "</blockquote>")
+        elif current in ("ul", "ol"):
+            group = []
+            while i < len(lines) and kind(lines[i]) == current:
+                group.append("<li>" + inline(re.sub(r"^\s*(?:[-+*]|\d+[.)])\s+", "", lines[i])) + "</li>")
+                i += 1
+            result.append(f"<{current}>" + "".join(group) + f"</{current}>")
+        else:
+            group = [line]
+            i += 1
+            while i < len(lines) and lines[i].strip() and kind(lines[i]) == "paragraph":
+                group.append(lines[i])
+                i += 1
+            result.append("<p>" + inline(" ".join(group)) + "</p>")
+    return "\n".join(result)
+
+
+class TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def teaser(body):
+    # First actual paragraph, not headings or list entries.
+    rendered = markdown(body)
+    m = re.search(r"<p>(.*?)</p>", rendered, re.S)
+    if not m:
+        return ""
+    parser = TextExtractor()
+    parser.feed(m[1])
+    text = " ".join("".join(parser.parts).split())
+    for match in re.finditer(r'[.!?]+["\u201d\u2019\']*(?=\s|$)', text):
+        prefix = text[:match.end()]
+        ending = prefix.rstrip("\"'\u201d\u2019")
+        if re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|"
+                     r"Hon|Rev|Gen|Gov|Sen|Rep|Pres|Capt|Col|Lt|Sgt|Cmdr)\.$",
+                     ending, re.I):
+            continue
+        # A company suffix can also end a sentence: a following capitalized
+        # word usually starts the next one, whereas lowercase or an acronym
+        # typically continues the current sentence.
+        next_word = re.match(r"\s+([^\W\d_]+)", text[match.end():])
+        if (re.search(r"\b(?:Inc|Corp|Co|Ltd)\.$", ending, re.I) and next_word and
+                (next_word[1][0].islower() or next_word[1].isupper())):
+            continue
+        return prefix
+    return text
+
+
+def strip_sources(body, sources):
+    # Only remove an exact writer-style terminal section matching metadata.
+    match = re.search(r"(?:^|\n)## Sources\s*\n\s*((?:- \[.*\]\(.*\)\s*\n?)+)\s*\Z", body)
+    if not match:
+        return body
+    found = []
+    for line in match[1].splitlines():
+        if not line.strip():
+            continue
+        item = line[2:].strip() if line.startswith("- ") else ""
+        link = link_at(item)
+        if not link or link[2] != len(item):
+            return body
+        found.append((unescape_md(link[0]), unescape_md(link[1])))
+    if [(name, unquote(link)) for name, link in found] == [
+            (" ".join(name.split()), unquote(link)) for name, link in sources]:
+        return body[:match.start()].rstrip()
+    return body
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from strings(key)
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def load_article(path):
+    try:
+        fields, body = parse_front_matter(path.read_text(encoding="utf-8"))
+        if fields.get("status") != "published":
+            return None
+        # XML 1.0 cannot represent controls or lone surrogates.
+        if any((ord(c) < 32 and c not in "\t\n\r") or
+               0xD800 <= ord(c) <= 0xDFFF or ord(c) in (0xFFFE, 0xFFFF)
+               for value in (*strings(fields), body) for c in value):
+            raise BuildError("invalid XML character")
+        if not SLUG.fullmatch(path.stem):
+            raise BuildError("unsafe filename stem")
+        title = fields.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise BuildError("missing title")
+        published = parse_date(fields.get("date"), "date")
+        if fields.get("published_at") is not None:
+            published = parse_date(fields["published_at"], "published_at", False)
+        updated = fields.get("updated")
+        if updated is not None:
+            parse_date(updated, "updated", False)
+        entries = fields.get("sources")
+        if not isinstance(entries, list) or not entries:
+            raise BuildError("missing sources")
+        sources = []
+        seen = set()
+        for entry in entries:
+            name, link = entry.get("name"), entry.get("link")
+            if not isinstance(name, str) or not name.strip() or not valid_url(link):
+                raise BuildError("invalid source name or link")
+            if link not in seen:
+                sources.append((name, link))
+                seen.add(link)
+        body = strip_sources(body, sources)
+        if not body.strip():
+            raise BuildError("missing article body")
+        return dict(slug=path.stem, title=title, date=fields["date"], updated=updated,
+                    published=published, sources=sources, body=body, teaser=teaser(body))
+    except (BuildError, OSError, UnicodeError) as exc:
+        raise BuildError(f"{path}: {exc}") from exc
+
+
+def shell(title, content, home):
     return f"""<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>News</title>
-    <style>
-      body {{ font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 42rem; padding: 0 1rem; line-height: 1.5; }}
-      article.story {{ border-bottom: 1px solid #ddd; padding: 1rem 0; }}
-      .meta {{ color: #555; font-size: 0.9rem; }}
-      .summary {{ margin: 0.5rem 0 0; }}
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>News</h1>
-{body}
-    </main>
-  </body>
-</html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>
+body {{ font-family: system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; overflow-wrap: anywhere; }}
+article {{ border-bottom: 1px solid #ddd; padding: 1rem 0; }}
+.meta {{ color: #555; }}
+blockquote {{ border-left: .2rem solid #aaa; margin-left: 0; padding-left: 1rem; }}
+</style></head><body><nav><a href="{html.escape(home, quote=True)}">News</a></nav><main>{content}</main></body></html>
 """
 
 
-def build(data_path: str | Path, out_path: str | Path) -> int:
-    """Load, sort and render stories, then write the output file."""
-    stories = sort_stories(load_stories(data_path))
-    page = render_page(stories)
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(page, encoding="utf-8")
-    return len(stories)
+def article_page(article, index_name):
+    esc = html.escape
+    updated = (f' · Updated <time datetime="{esc(article["updated"], quote=True)}">'
+               f'{esc(article["updated"])}</time>') if article["updated"] else ""
+    sources = "".join(f'<li><a href="{esc(link, quote=True)}">{esc(name)}</a></li>'
+                      for name, link in article["sources"])
+    content = (f'<article><h1>{esc(article["title"])}</h1><p class="meta">'
+               f'<time datetime="{esc(article["date"], quote=True)}">{esc(article["date"])}</time>'
+               f'{updated}</p>{markdown(article["body"])}'
+               f'<section><h2>Sources</h2><ul>{sources}</ul></section></article>')
+    return shell(article["title"], content, "../" + quote(index_name, safe=""))
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build the news front page.")
-    parser.add_argument("--data", default=str(DEFAULT_DATA), help="path to stories.json")
-    parser.add_argument("--out", default=str(DEFAULT_OUT), help="path to write index.html")
-    args = parser.parse_args(argv)
+def index_page(articles, index_name):
+    entries = []
+    for a in articles[:30]:
+        count = len(a["sources"])
+        entries.append(f'<article><h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
+                       f'<p class="meta"><time datetime="{html.escape(a["date"], quote=True)}">'
+                       f'{html.escape(a["date"])}</time> · {count} {"source" if count == 1 else "sources"}</p>'
+                       f'<p>{html.escape(a["teaser"])}</p></article>')
+    return shell("News", "<h1>News</h1>" + ("\n".join(entries) or "<p>No articles yet.</p>"),
+                 quote(index_name, safe=""))
 
+
+def feed(articles, base):
+    rss = ET.Element("rss", version="2.0")
+    channel = ET.SubElement(rss, "channel")
+    for key, value in (("title", "News"), ("link", base), ("description", "Latest news articles")):
+        ET.SubElement(channel, key).text = value
+    for a in articles[:30]:
+        item = ET.SubElement(channel, "item")
+        link = urljoin(base, "articles/" + a["slug"] + ".html")
+        for key, value in (("title", a["title"]), ("link", link), ("guid", link),
+                           ("pubDate", format_datetime(a["published"], usegmt=True)),
+                           ("description", a["teaser"])):
+            node = ET.SubElement(item, key)
+            if key == "guid":
+                node.set("isPermaLink", "true")
+            node.text = value
+    return ET.tostring(rss, encoding="unicode", xml_declaration=True)
+
+
+def read_manifest(root):
+    path = root / MANIFEST
+    if path.is_symlink():
+        raise BuildError("manifest is a symlink")
+    if not path.exists():
+        return set()
     try:
-        count = build(args.data, args.out)
-    except (StoryError, json.JSONDecodeError, FileNotFoundError, OSError) as exc:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(data, dict) or set(data) != {"articles"} or
+                not isinstance(data["articles"], list) or
+                any(not isinstance(x, str) or not SLUG.fullmatch(x) for x in data["articles"]) or
+                len(set(data["articles"])) != len(data["articles"])):
+            raise ValueError
+        return set(data["articles"])
+    except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        raise BuildError(f"{path}: invalid manifest") from exc
+
+
+def build(articles_dir, out_path, base=DEFAULT_SITE, missing_ok=False):
+    base = site_url(base)
+    directory = Path(articles_dir)
+    if not directory.is_dir():
+        if not (missing_ok and not directory.exists()):
+            raise BuildError(f"{directory}: article directory does not exist or is not a directory")
+        paths = []
+    else:
+        paths = sorted(directory.glob("*.md"))
+    articles = [article for path in paths if (article := load_article(path)) is not None]
+    articles.sort(key=lambda a: a["slug"])
+    articles.sort(key=lambda a: a["published"], reverse=True)
+    root = Path(out_path).parent
+    out = Path(out_path)
+    if out.name in ("feed.xml", MANIFEST, "articles", "", ".", ".."):
+        raise BuildError("index output conflicts with site files")
+    old = read_manifest(root)
+    new = {a["slug"] for a in articles}
+    pages = root / "articles"
+    if pages.is_symlink() or (pages.exists() and not pages.is_dir()):
+        raise BuildError(f"{pages}: not a safe article directory")
+    for slug in old | new:
+        path = pages / (slug + ".html")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise BuildError(f"{path}: unsafe output path")
+        if slug in new - old and path.exists():
+            raise BuildError(f"{path}: refusing to overwrite unmanaged file")
+    for path in (out, root / "feed.xml"):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise BuildError(f"{path}: unsafe output path")
+    # Render everything, then stage all files before changing live output.
+    rendered = {a["slug"] + ".html": article_page(a, out.name) for a in articles}
+    index = index_page(articles, out.name)
+    rss = feed(articles, base)
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".news-build-", dir=root) as temp:
+        stage = Path(temp)
+        for name, content in rendered.items():
+            (stage / name).write_text(content, encoding="utf-8")
+        (stage / "index").write_text(index, encoding="utf-8")
+        (stage / "feed").write_text(rss, encoding="utf-8")
+        # A union journal makes newly installed pages recoverable after interruption.
+        (stage / "journal").write_text(json.dumps({"articles": sorted(old | new)}), encoding="utf-8")
+        (stage / "manifest").write_text(json.dumps({"articles": sorted(new)}), encoding="utf-8")
+        pages.mkdir(exist_ok=True)
+        os.replace(stage / "journal", root / MANIFEST)
+        for name in rendered:
+            os.replace(stage / name, pages / name)
+        for slug in old - new:
+            (pages / (slug + ".html")).unlink(missing_ok=True)
+        os.replace(stage / "index", out)
+        os.replace(stage / "feed", root / "feed.xml")
+        os.replace(stage / "manifest", root / MANIFEST)
+    return len(articles)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build published articles.")
+    parser.add_argument("--data", help=argparse.SUPPRESS)
+    parser.add_argument("--articles-dir", help="directory of Markdown articles (default: articles/)")
+    parser.add_argument("--out", default=str(DEFAULT_OUT), help="path to index.html")
+    parser.add_argument("--site-url", default=DEFAULT_SITE, help="public base URL (default: localhost preview)")
+    args = parser.parse_args(argv)
+    if args.data is not None:
+        parser.error("--data is no longer supported; use --articles-dir")
+    try:
+        count = build(args.articles_dir or DEFAULT_ARTICLES, args.out, args.site_url,
+                      missing_ok=args.articles_dir is None)
+    except (BuildError, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-    print(f"wrote {count} stories to {args.out}")
+    print(f"wrote {count} published articles to {args.out}")
     return 0
 
 
