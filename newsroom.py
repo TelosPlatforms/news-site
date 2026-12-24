@@ -12,6 +12,7 @@ import sys
 
 import collector
 import grouper
+import writer
 from model_client import ModelError
 
 
@@ -37,8 +38,17 @@ def main(argv: list[str] | None = None) -> int:
         "--db", default=str(collector.DEFAULT_DB), help="path to news.db"
     )
 
+    write_parser = subparsers.add_parser("write", help="write ready stories with a model")
+    write_parser.add_argument("--db", default=str(collector.DEFAULT_DB), help="path to news.db")
+    write_parser.add_argument(
+        "--articles-dir", default=str(writer.DEFAULT_ARTICLES), help="article output directory"
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    if args.command == "write":
+        return writer.write(args.db, args.articles_dir)
 
     try:
         sources = collector.load_sources(args.sources)

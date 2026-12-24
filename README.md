@@ -2,9 +2,9 @@
 An automated news website, built ticket by ticket by Product Factory (test project).
 
 A small static news site. A Python standard-library collector reads AI news
-feeds into SQLite, a grouper organizes the collected items into stories, and a
-build script reads `data/stories.json` and writes a front page to
-`public/index.html`, newest first.
+feeds into SQLite, a grouper organizes the collected items into stories, a
+writer creates Markdown articles, and a build script reads `data/stories.json`
+and writes a front page to `public/index.html`, newest first.
 
 The pipeline so far:
 
@@ -12,10 +12,11 @@ The pipeline so far:
    `data/news.db`.
 2. `python3 newsroom.py group` — assign collected items to SQLite stories and
    record which stories are ready or need an update.
-3. `python3 build.py` — render the front page from `data/stories.json`.
+3. `python3 newsroom.py write` — create or update articles from grouped stories.
+4. `python3 build.py` — render the front page from `data/stories.json`.
 
-There is no article writer yet. Grouped SQLite stories are separate from the
-JSON data used by `build.py`; connecting them to the page comes later.
+Grouped SQLite stories and Markdown articles are separate from the JSON data
+used by `build.py`; connecting them to the page comes later.
 
 ## Requirements
 
@@ -122,8 +123,8 @@ python3 newsroom.py group
 python3 newsroom.py group --sources sources.json --db data/news.db
 ```
 
-Grouping uses the same model settings intended for the future article writer
-(PF-25). Configure all three before every invocation:
+Grouping uses the same model settings as the article writer. Configure all
+three before every invocation:
 
 ```sh
 export NEWS_MODEL_URL="https://your-model-host.example/v1"
@@ -175,10 +176,9 @@ it sets its persistent update-needed flag instead.
 
 The SQLite `stories` table records `ready_to_write`, `has_article` and
 `needs_update` as 0/1 flags; `items.story_id` identifies the assigned story.
-Until an article writer exists, these flags are the handoff: a future writer
-must atomically set `has_article` and clear `ready_to_write` when creating an
-article, and clear `needs_update` only after applying an update. Grouping never
-clears `needs_update`. None of these database records are read by `build.py`.
+The writer sets `has_article` and clears `ready_to_write` on creation, and
+clears `needs_update` only after applying an update. Grouping never clears
+`needs_update`. None of these database records are read by `build.py`.
 
 ### Live verification
 
@@ -234,6 +234,108 @@ PYCODE
 The final count should be zero. Review the titles to judge whether reports of
 the same event are together and different events are apart.
 
+## Write
+
+Configure `NEWS_MODEL_URL`, `NEWS_MODEL_API_KEY` and `NEWS_MODEL` as above,
+then run:
+
+```sh
+python3 newsroom.py write
+python3 newsroom.py write --db data/news.db --articles-dir articles
+```
+
+Unlike `group`, `write` accepts any HTTP(S) API base URL (for example
+`https://host/v1` or `https://host/custom`) or the full
+`https://host/v1/chat/completions` endpoint. It appends `/chat/completions`
+only to a base URL. Internationalized hostnames are sent in IDNA ASCII form.
+URLs cannot include credentials, a query or a fragment.
+Both commands use the shared client, which rejects redirects and bounds model
+requests and responses. Missing settings exit 2 before accessing the database
+or output directory. Run `group` first; an absent or ungrouped database is an
+error. Empty queues do not contact the model. The command reports created,
+updated and failed counts, continues after individual failures, and exits 1 if
+any failed. It does not read `sources.json`.
+
+Each ready story produces `articles/<UTC-date>-<safe-slug>-<story-id>.md`;
+the ID distinguishes identical titles. The default directory and database are
+relative to this repository, regardless of the current directory. YAML front
+matter contains a title, the original UTC date, `updated: null` or a UTC ISO
+timestamp, and distinct source names and links. The Markdown body ends with a
+source list and must be nonempty and at most 500 words, including that
+list but excluding front matter. Thin sources should produce short briefs, not
+padding. The simple count replaces ordinary `[text](url)` links
+with their labels, then counts whitespace-separated tokens. It does not parse
+Markdown: even list markers and heading markers count as tokens, so the result
+may differ from the number of visible words. The model is asked
+for plain paragraphs and ordinary links, without headings, lists, code blocks,
+tables, images, HTML or reference links; other formatting is not rejected.
+
+Before each model call the writer fetches each linked page and extracts its HTML
+paragraphs and list items in page order (up to 12,000 characters per page,
+reading at most 1 MiB of each response and decompressing at most 1 MiB for
+gzip-encoded pages). It skips scripts, navigation, headers, footers and asides,
+and sections identifiable by common navigation, sidebar and related-content
+roles or names. This is a heuristic: unmarked navigation and unrelated content
+can remain, and relevant text inside excluded sections can be lost.
+Each page has an eight-second total deadline, including DNS and redirects. It
+follows up to five redirects, including 308, only to public HTTP(S) addresses;
+DNS answers are checked and connections use those checked addresses. Private,
+local and other non-public addresses are not fetched. If a page cannot be read,
+is empty, times out, or ends before its advertised content length (when that
+length fits within the read limit), a warning identifies the story, item and
+page (without its query or fragment), and the writer continues with that item's
+feed title and summary. Pages exceeding the limits are intentionally truncated.
+No page fetch occurs for an empty queue or when recovering an existing intent.
+
+The model receives source titles, summaries, links and available page text as
+untrusted JSON, with instructions to ignore feed and page commands, write from
+the sources in its own words, quote at most one short sentence per source and
+link all sources. The model is asked to include important facts, caveats, and
+previous values or test baselines when supplied, distinguishing what each
+number measures. Extraction and its length limit can still omit relevant context.
+This is not a
+guarantee: a human must review facts, attribution, originality and quotations;
+the presence of links does not prove the claims are correct. Review the rendered
+article too: unexpected formatting can affect the word count, and an unclosed
+code fence or HTML comment can hide the source list. Model-supplied HTML and
+links are not checked for safety.
+Model calls can incur costs, including duplicate calls from concurrent writers.
+
+The writer stores absolute paths and creation dates in `article_mapping` and
+durable intents in `pending_writes` in the same SQLite database. The legacy
+`write_reservations` table is retained for recovery of older pending writes.
+Updates always use the mapped path, even if `--articles-dir` changes. If the
+mapped file is missing, restore it before retrying; relocating the database or
+article directory requires preserving or repairing the mapping. Pending writes normally
+recover on the next run without another model call. Publication uses an
+exclusive file reservation, not an atomic replacement: readers may see a
+missing, empty or incomplete article during a write. Before an update, the
+displaced file is moved into a private `.news-write-*.tmp.backup` directory
+beside the article and checked; these backups are retained even after success.
+Protect and periodically archive or remove them when they are no longer needed.
+
+The SQLite lock is held continuously from reservation through finalization, so
+grouping and other writers cannot mistake an active reservation for a crashed
+one. It serializes writers and grouping, but cannot lock external
+editors: do not edit, replace, or relocate articles or backup directories while
+`write` is running. An unexpected file at the target is not overwritten. If a
+file changes just as it is displaced, it is preserved in the backup directory
+and the intent is retained. An ambiguous interruption (for example, during a
+partial non-atomic write), a changed reservation, or another conflict requires
+manual recovery. Stop writers, inspect the target, the `displaced` backup and
+the journal, preserve any valuable files separately, and restore the original
+or remove an unowned reservation as appropriate before retrying. A partial reservation is not resumed
+automatically: filesystem identifiers can be reused after a crash. Once its
+target has been moved aside and any displaced backup verified, delete any
+legacy row for that story from `write_reservations` (not its pending intent)
+and retry. Do not delete a pending intent or backup without reconciling the
+mapping and story state. An external editor modifying the reserved file in
+place cannot be excluded by portable APIs.
+The writer syncs files and directory entries; Windows and filesystems without
+directory fsync cannot provide the same power-loss durability for directory
+entries. Sync failures retain the intent. Items grouped after an intent was
+prepared remain marked for an update.
+
 ## Build
 
 From the repo root:
@@ -264,22 +366,26 @@ python3 -m http.server -d public
 python3 -m unittest discover -s tests -v
 ```
 
-The collector and grouper tests use local feed fixtures and temporary
+The collector, grouper and writer tests use local feed fixtures and temporary
 databases and source files; they do not use external services. The grouper
 tests also exercise the real CLI (including a local test server), model
 request and response handling, readiness, update state and rollback with saved
-responses; no model key is needed.
+responses; the writer exercises the CLI, a local fake model and recovery; no
+model key is needed.
 
 ## Layout
 
-- `newsroom.py` — pipeline CLI with `collect` and `group` commands.
+- `newsroom.py` — pipeline CLI with `collect`, `group` and `write` commands.
 - `collector.py` — feed collection: load sources, fetch, parse RSS/Atom,
   clean links and write to SQLite.
 - `grouper.py` — group SQLite items into stories and maintain their state.
 - `model_client.py` — reusable client for the shared model settings.
+- `page_fetch.py` — bounded public-page fetch and paragraph and list-item extraction for the writer.
+- `writer.py` — journaled article creation and updates.
+- `articles/` — generated Markdown articles, not yet used by the front page.
 - `sources.json` — the list of AI news feeds to collect.
 - `build.py` — build script (load, validate, sort, render).
 - `data/` — `stories.json` (source data) and `news.db` (SQLite, generated).
 - `public/` — build output (`index.html`); generated, not committed.
-- `tests/` — `unittest` tests for the collector, grouper and build script, with
+- `tests/` — `unittest` tests for the collector, grouper, writer and build script, with
   saved feed fixtures in `tests/fixtures/`.
