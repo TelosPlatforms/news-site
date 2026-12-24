@@ -143,7 +143,7 @@ def parse_date(value, field, date_only=True):
 
 
 def unescape_md(text):
-    return html.unescape(re.sub(r"\\([\\`*{}\[\]()#+.!_\-])", r"\1", text))
+    return TOKEN.sub(lambda m: m[1] if m[1] is not None else html.unescape(m[2]), text)
 
 
 # Escaped characters and entities are consumed before Markdown punctuation.
@@ -309,23 +309,15 @@ def teaser(body):
     return text
 
 
-def strip_sources(body, sources):
-    # Only remove an exact writer-style terminal section matching metadata.
-    match = re.search(r"(?:^|\n)## Sources\s*\n\s*((?:- \[.*\]\(.*\)\s*\n?)+)\s*\Z", body)
-    if not match:
-        return body
-    found = []
-    for line in match[1].splitlines():
-        if not line.strip():
-            continue
-        item = line[2:].strip() if line.startswith("- ") else ""
-        link = link_at(item)
-        if not link or link[2] != len(item):
-            return body
-        found.append((unescape_md(link[0]), unescape_md(link[1])))
-    if [(name, unquote(link)) for name, link in found] == [
-            (" ".join(name.split()), unquote(link)) for name, link in sources]:
-        return body[:match.start()].rstrip()
+def strip_sources(body):
+    # Replace only a terminal writer-style list; preserve prose and other sections.
+    for heading in reversed(list(re.finditer(r"(?m)^## Sources[ \t]*\n", body))):
+        lines = [line for line in body[heading.end():].splitlines() if line.strip()]
+        if lines and all(
+            line.startswith("- ") and (link := link_at(line[2:])) and link[2] == len(line[2:])
+            for line in lines
+        ):
+            return body[:heading.start()].rstrip()
     return body
 
 
@@ -374,7 +366,7 @@ def load_article(path):
             if link not in seen:
                 sources.append((name, link))
                 seen.add(link)
-        body = strip_sources(body, sources)
+        body = strip_sources(body)
         if not body.strip():
             raise BuildError("missing article body")
         return dict(slug=path.stem, title=title, date=fields["date"], updated=updated,
@@ -383,7 +375,7 @@ def load_article(path):
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def shell(title, content, home):
+def shell(title, content):
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -393,7 +385,7 @@ body {{ font-family: system-ui, sans-serif; max-width: 42rem; margin: 2rem auto;
 article {{ border-bottom: 1px solid #ddd; padding: 1rem 0; }}
 .meta {{ color: #555; }}
 blockquote {{ border-left: .2rem solid #aaa; margin-left: 0; padding-left: 1rem; }}
-</style></head><body><nav><a href="{html.escape(home, quote=True)}">News</a></nav><main>{content}</main></body></html>
+</style></head><body><main>{content}</main></body></html>
 """
 
 
@@ -406,11 +398,12 @@ def article_page(article, index_name):
     content = (f'<article><h1>{esc(article["title"])}</h1><p class="meta">'
                f'<time datetime="{esc(article["date"], quote=True)}">{esc(article["date"])}</time>'
                f'{updated}</p>{markdown(article["body"])}'
-               f'<section><h2>Sources</h2><ul>{sources}</ul></section></article>')
-    return shell(article["title"], content, "../" + quote(index_name, safe=""))
+               f'<section><h2>Sources</h2><ul>{sources}</ul></section></article>'
+               f'<nav><a href="../{quote(index_name, safe="")}">News</a></nav>')
+    return shell(article["title"], content)
 
 
-def index_page(articles, index_name):
+def index_page(articles):
     entries = []
     for a in articles[:30]:
         count = len(a["sources"])
@@ -418,8 +411,7 @@ def index_page(articles, index_name):
                        f'<p class="meta"><time datetime="{html.escape(a["date"], quote=True)}">'
                        f'{html.escape(a["date"])}</time> · {count} {"source" if count == 1 else "sources"}</p>'
                        f'<p>{html.escape(a["teaser"])}</p></article>')
-    return shell("News", "<h1>News</h1>" + ("\n".join(entries) or "<p>No articles yet.</p>"),
-                 quote(index_name, safe=""))
+    return shell("News", "<h1>News</h1>" + ("\n".join(entries) or "<p>No articles yet.</p>"))
 
 
 def feed(articles, base):
@@ -461,12 +453,14 @@ def read_manifest(root):
 def build(articles_dir, out_path, base=DEFAULT_SITE, missing_ok=False):
     base = site_url(base)
     directory = Path(articles_dir)
-    if not directory.is_dir():
-        if not (missing_ok and not directory.exists()):
-            raise BuildError(f"{directory}: article directory does not exist or is not a directory")
+    try:
+        paths = sorted(path for path in directory.iterdir() if path.suffix == ".md")
+    except FileNotFoundError as exc:
+        if not missing_ok:
+            raise BuildError(f"{directory}: article directory does not exist") from exc
         paths = []
-    else:
-        paths = sorted(directory.glob("*.md"))
+    except OSError as exc:
+        raise BuildError(f"{directory}: cannot list article directory: {exc}") from exc
     articles = [article for path in paths if (article := load_article(path)) is not None]
     articles.sort(key=lambda a: a["slug"])
     articles.sort(key=lambda a: a["published"], reverse=True)
@@ -490,10 +484,14 @@ def build(articles_dir, out_path, base=DEFAULT_SITE, missing_ok=False):
             raise BuildError(f"{path}: unsafe output path")
     # Render everything, then stage all files before changing live output.
     rendered = {a["slug"] + ".html": article_page(a, out.name) for a in articles}
-    index = index_page(articles, out.name)
+    index = index_page(articles)
     rss = feed(articles, base)
     root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".news-build-", dir=root) as temp:
+    resolved_root = root.resolve()
+    stage_parent = resolved_root.parent
+    if stage_parent == resolved_root or stage_parent.stat().st_dev != resolved_root.stat().st_dev:
+        raise BuildError(f"{root}: cannot stage outside site on the same filesystem")
+    with tempfile.TemporaryDirectory(prefix=".news-build-", dir=stage_parent) as temp:
         stage = Path(temp)
         for name, content in rendered.items():
             (stage / name).write_text(content, encoding="utf-8")

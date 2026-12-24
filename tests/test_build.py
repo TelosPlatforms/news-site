@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -109,12 +110,41 @@ class BuildTests(unittest.TestCase):
         self.assertIn("2 sources", home)
         self.assertIn("articles/story.html", home)
 
-    def test_sources_mismatch_is_retained(self):
+    def test_stale_writer_sources_replaced_from_metadata(self):
         p = self.put("story")
-        p.write_text(p.read_text().replace("- [Example]", "- [Different]"))
+        text = p.read_text().replace(
+            "\n---\n\n", '\n  - name: "Another"\n    link: "https://example.org/other"\n---\n\n', 1)
+        p.write_text(text)
         self.run_build()
         page = self.page("story")
-        self.assertEqual(page.count("<h2>Sources</h2>"), 2)
+        self.assertEqual(page.count("<h2>Sources</h2>"), 1)
+        self.assertIn('<a href="https://example.org/a?x=1&amp;y=2">Example</a>', page)
+        self.assertIn('<a href="https://example.org/other">Another</a>', page)
+        self.assertIn("2 sources", self.out.read_text())
+
+    def test_sources_section_with_prose_is_preserved(self):
+        self.put("story", body="News happened.\n\n## Sources\n\nSome additional context.")
+        self.run_build()
+        self.assertIn("Some additional context.", self.page("story"))
+        self.assertEqual(self.page("story").count("<h2>Sources</h2>"), 2)
+
+    def test_body_link_query_separators_and_entities(self):
+        url = "https://example.org/report?metric=views&region=US"
+        self.put("story", body=f"See [raw]({url}) and [entity]({url.replace('&', '&amp;')}).")
+        self.run_build()
+        class Links(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.hrefs = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "a":
+                    self.hrefs.append(dict(attrs)["href"])
+
+        links = Links()
+        links.feed(self.page("story"))
+        self.assertEqual(links.hrefs[:2], [url, url])
+        self.assertEqual(self.page("story").count("metric=views&amp;region=US"), 2)
 
     def test_balanced_links_identifiers_and_teaser(self):
         url = "https://en.wikipedia.org/wiki/Artificial_intelligence_(AI)"
@@ -195,12 +225,14 @@ class BuildTests(unittest.TestCase):
                 home_links, page_links = Links(), Links()
                 home_links.feed(home)
                 page_links.feed(page)
-                self.assertEqual(unquote(urlsplit(home_links.links[0]).path), name)
-                self.assertEqual(unquote(urlsplit(page_links.links[0]).path), "../" + name)
+                self.assertEqual(home_links.links, ["articles/story.html"])
+                self.assertEqual(unquote(urlsplit(page_links.links[-1]).path), "../" + name)
                 self.assertEqual(urljoin("https://example.org/project/articles/story.html",
-                                         page_links.links[0]),
-                                 urljoin("https://example.org/project/", home_links.links[0]))
-                self.assertIn("articles/story.html", home_links.links)
+                                         page_links.links[-1]),
+                                 "https://example.org/project/" + page_links.links[-1][3:])
+                self.assertLess(page.index("<h1>story</h1>"), page.index("<nav>"))
+                self.assertLess(page.index("</article>"), page.index("<nav>"))
+                self.assertNotIn("<nav>", home)
 
     def test_writer_source_escaping_and_legacy_dates(self):
         self.put("escaped", date="2025-01-01T03:00:00+03:00",
@@ -306,6 +338,47 @@ class BuildTests(unittest.TestCase):
         self.run_build()
         self.assertFalse((self.out.parent / "articles/first.html").exists())
         self.assertTrue((self.out.parent / "articles/second.html").exists())
+
+    def test_crashed_staging_is_outside_site_and_withdrawal_recovers(self):
+        p = self.put("private", body="A distinctive confidential story.")
+        script = (
+            "import os, sys, build\n"
+            "build.os.replace = lambda *args: os._exit(91)\n"
+            "build.main(sys.argv[1:])\n"
+        )
+        result = subprocess.run([sys.executable, "-c", script, *self.args],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 91, result.stderr)
+        stages = list(self.root.glob(".news-build-*"))
+        self.assertEqual(len(stages), 1)
+        self.assertIn("distinctive confidential story", (stages[0] / "private.html").read_text())
+        self.assertEqual(stages[0].stat().st_mode & 0o777, 0o700)
+        self.assertFalse(list(self.out.parent.rglob(".news-build-*")))
+        p.write_text(p.read_text().replace("status: published", "status: held"))
+        self.run_build()
+        self.assertIn("No articles yet", self.out.read_text())
+        self.assertFalse((self.out.parent / "articles/private.html").exists())
+        for path in self.out.parent.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"distinctive confidential story", path.read_bytes())
+
+    def test_input_listing_error_preserves_site(self):
+        self.put("story")
+        self.run_build()
+        before = {p.relative_to(self.out.parent): p.read_bytes()
+                  for p in self.out.parent.rglob("*") if p.is_file()}
+        original = Path.iterdir
+        def fail_listing(path):
+            if path == self.articles:
+                raise PermissionError("listing denied")
+            return original(path)
+        with mock.patch.object(Path, "iterdir", fail_listing):
+            error = self.run_build(1)
+        self.assertIn(str(self.articles), error)
+        self.assertIn("listing denied", error)
+        after = {p.relative_to(self.out.parent): p.read_bytes()
+                 for p in self.out.parent.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
 
     def test_manifest_and_unmanaged_paths_are_protected(self):
         self.put("story")

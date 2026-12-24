@@ -398,15 +398,20 @@ are escaped; unsupported Markdown and raw HTML remain text. Link destinations
 must be safe absolute HTTP(S) URLs, and may contain balanced parentheses.
 Teaser sentence boundaries use heuristics for common abbreviations, not a
 language model; check the resulting teaser when reviewing an article.
-A writer-generated final Sources list is
-replaced with one canonical list from metadata when it matches; otherwise the
-authored body is retained and a canonical list appended.
+A terminal writer-format Sources list is replaced with one canonical list from
+the source metadata, even if the old list differs. A Sources section containing
+prose or other formatting is retained, and the canonical list is appended.
 
 The builder validates and renders all input before staging output. It keeps
 `.news-site-manifest.json` to remove only its own stale article pages, including
 articles no longer published or deleted, without deleting unrelated files.
 An invalid manifest, symlink or conflicting unmanaged article page fails the
-build. Output replacement involves multiple files and is not atomic: **do not
+build. Staging uses a private temporary directory outside the site directory,
+on the same filesystem; a filesystem mounted at the site root cannot be used
+when its parent is on another filesystem. An interrupted process can leave
+`.news-build-*` directories beside the site containing article copies: protect
+them from publication and remove them when no build is running.
+Output replacement involves multiple files and is not atomic: **do not
 deploy a failed or interrupted build**. Rerun successfully before deploying;
 the manifest journal allows stale-page cleanup to recover. Do not modify output
 or run concurrent builds during a build.
