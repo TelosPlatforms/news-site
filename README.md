@@ -669,11 +669,12 @@ The runner discovers the same `test*.py` tests as `unittest discover -s tests`
 and runs discovered files in separate processes. It uses at most two file
 workers, limited further by available CPUs, affinity and Linux cgroup CPU
 quota. The coordinator and subprocesses started by tests are additional
-processes. It prints each file's test progress and the total actually run.
-Scenario stdout and stderr are suppressed on success and included with failure
-tracebacks; output that bypasses those buffers (including inherited child-process
-output) is labelled separately. If a worker ends without a result, its saved
-scenario output is shown. The runner exits nonzero on a test or discovery
+processes. It streams test progress with the file name and prints the total
+actually run. Scenario stdout and stderr are suppressed on success; the complete
+output through teardown and cleanup is labelled with the failed test or fixture.
+Coordinator discovery output and output that bypasses the scenario buffers
+(including inherited child-process output) are labelled separately. If a worker
+ends without a result, its saved scenario output is shown. The runner exits nonzero on a test or discovery
 failure, a crashed worker or missing tests.
 The separate `tests/live_group_check.py` is a manual model-quality check, not
 part of unittest discovery.

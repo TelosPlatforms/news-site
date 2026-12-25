@@ -1,6 +1,7 @@
 """Run unittest discovery in parallel, one discovered file/package per worker."""
 
 import concurrent.futures
+import contextlib
 from collections import Counter
 import json
 import io
@@ -151,17 +152,44 @@ class RecordingResult(unittest.TextTestResult):
         super().__init__(*args, **kwargs)
         self.ids = []
 
-    def _restoreStdout(self):
-        # Tracebacks already contain buffered output; avoid mirroring it to the
-        # unmanaged file, where it would be reported a second time.
-        self._mirrorOutput = False
-        super()._restoreStdout()
+    def _setupStdout(self):
+        self.failed_scope = []
+        super()._setupStdout()
+
+    def _exc_info_to_string(self, err, test):
+        # Attach the complete scope at restore time, after teardown and cleanup.
+        buffering = self.buffer
+        self.buffer = False
+        try:
+            return super()._exc_info_to_string(err, test)
+        finally:
+            self.buffer = buffering
+
+    def addFailure(self, test, err):
+        self.failed_scope.append(str(test))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.failed_scope.append(str(test))
+        super().addError(test, err)
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self.failed_scope.append(str(subtest))
+        super().addSubTest(test, subtest, err)
 
     def addUnexpectedSuccess(self, test):
+        self.failed_scope.append(str(test))
         super().addUnexpectedSuccess(test)
-        for name, buffer in (("stdout", self._stdout_buffer), ("stderr", self._stderr_buffer)):
-            if buffer and buffer.getvalue():
-                self.stream.writeln(f"Unexpected success {test}: captured {name}:\n{buffer.getvalue()}")
+
+    def _restoreStdout(self):
+        if self.buffer and self.failed_scope:
+            for name, buffer in (("stdout", self._stdout_buffer), ("stderr", self._stderr_buffer)):
+                if buffer and buffer.getvalue():
+                    self.stream.writeln(f"Captured {name} for {', '.join(self.failed_scope)}:\n{buffer.getvalue()}")
+            self.stream.flush()
+        self._mirrorOutput = False
+        super()._restoreStdout()
 
     def startTest(self, test):
         self.ids.append(test.id())
@@ -230,14 +258,39 @@ def read_result(path):
     return data
 
 
-def main():
+@contextlib.contextmanager
+def capture_discovery(output):
+    """Capture Python and inherited descriptor output during coordinator discovery."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(1), os.dup(2)]
     try:
-        suites, discovery_errors = discover()
-        jobs = [(index, name, list(test_ids(suite))) for index, (suite, name) in enumerate(suites)]
-    except Exception:
-        traceback.print_exc()
-        print("Discovery failed.", flush=True)
-        return 1
+        os.dup2(output.fileno(), 1)
+        os.dup2(output.fileno(), 2)
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            yield
+    finally:
+        output.flush()
+        for fd, original in zip((1, 2), saved):
+            os.dup2(original, fd)
+            os.close(original)
+
+
+def main():
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as discovery_output:
+        try:
+            with capture_discovery(discovery_output):
+                suites, discovery_errors = discover()
+                jobs = [(index, name, list(test_ids(suite))) for index, (suite, name) in enumerate(suites)]
+        except Exception:
+            traceback.print_exc()
+            print("Discovery failed.", flush=True)
+            return 1
+        finally:
+            discovery_output.seek(0)
+            captured = discovery_output.read()
+            if captured:
+                print("Coordinator discovery output (scenario diagnostics):\n" + captured, flush=True)
     failed = bool(discovery_errors)
     if discovery_errors:
         print("Discovery errors:\n" + "\n".join(discovery_errors), flush=True)
@@ -257,11 +310,16 @@ def main():
             with lock:
                 print(f"START {name} (discovery unit {index})", flush=True)
             try:
-                process = subprocess.run(
+                process = subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), "--worker", str(index), str(path)],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                 )
-                output = process.stdout
+                with process.stdout:
+                    for line in process.stdout:
+                        with lock:
+                            print(f"[{name}] {line}", end="", flush=True)
+                process.wait()
+                output = ""
                 try:
                     result = read_result(path)
                     problem = ""

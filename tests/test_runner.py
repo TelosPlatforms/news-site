@@ -65,7 +65,7 @@ class Special(unittest.TestCase):
         self.assertIn("test_added", result.stdout)
         self.assertIn("test_nested", result.stdout)
         self.assertIn("START special/__init__.py", result.stdout)
-        self.assertEqual(sum(line.startswith("test_duplicate ") for line in result.stdout.splitlines()), 2)
+        self.assertEqual(sum("test_duplicate " in line for line in result.stdout.splitlines()), 2)
         self.assertNotIn("must not be imported", result.stdout)
 
     def test_failure_import_error_and_skip_do_not_hide_other_files(self):
@@ -127,7 +127,7 @@ class Scenarios(unittest.TestCase):
         for message in ('failure stdout', 'failure stderr', 'assertion detail',
                         'error stdout', 'error stderr', 'exception detail',
                         'subtest stdout', 'subtest stderr', 'subtest detail',
-                        'unexpected stdout', 'unexpected stderr', 'Unexpected success',
+                        'unexpected stdout', 'unexpected stderr', 'unexpected success',
                         'Traceback', 'skipped=1', 'expected failures=1', 'unexpected successes=1'):
             self.assertIn(message, result.stdout)
 
@@ -176,6 +176,85 @@ class Teardown(unittest.TestCase):
         for message in ('setUpClass', 'class stdout', 'class stderr', 'class failure',
                         'tearDownClass', 'teardown stdout', 'teardown stderr', 'teardown failure'):
             self.assertIn(message, result.stdout)
+
+    def test_late_failure_output_is_retained(self):
+        self.put("test_late.py", """
+import sys, unittest
+class Late(unittest.TestCase):
+    def tearDown(self):
+        print('teardown stdout')
+        print('teardown stderr', file=sys.stderr)
+        self.addCleanup(lambda: print('cleanup stdout'))
+    def test_failure(self):
+        self.fail('failure detail')
+    def test_subtest(self):
+        with self.subTest(part=1): self.fail('subtest detail')
+        print('after subtest stdout')
+        print('after subtest stderr', file=sys.stderr)
+""")
+        result = self.invoke_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for message in ('failure detail', 'subtest detail', 'teardown stdout',
+                        'teardown stderr', 'cleanup stdout', 'after subtest stdout',
+                        'after subtest stderr'):
+            self.assertIn(message, result.stdout)
+
+    def test_coordinator_discovery_output_is_labelled(self):
+        self.put("test_discovery.py", """
+import os, subprocess, sys, unittest
+print('import stdout')
+os.write(2, b'discovery fd stderr\\n')
+subprocess.run([sys.executable, '-c', "print('discovery child output')"], check=True)
+print('import stderr', file=sys.stderr)
+def load_tests(loader, tests, pattern):
+    print('load stdout')
+    print('load stderr', file=sys.stderr)
+    return tests
+class Case(unittest.TestCase):
+    def test_pass(self): pass
+""")
+        result = self.invoke_suite()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        prefix = result.stdout.split('START ', 1)[0]
+        self.assertIn('Coordinator discovery output', prefix)
+        for message in ('import stdout', 'import stderr', 'load stdout', 'load stderr',
+                        'discovery fd stderr', 'discovery child output'):
+            self.assertIn(message, prefix)
+
+    def test_progress_is_visible_before_worker_finishes(self):
+        self.put("test_progress.py", """
+import pathlib, time, unittest
+class Progress(unittest.TestCase):
+    def test_a_fast(self): pass
+    def test_b_blocked(self):
+        marker = pathlib.Path(__file__).parent / 'release'
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline: time.sleep(0.01)
+        if not marker.exists(): self.fail('release timed out')
+""")
+        process = subprocess.Popen(
+            [sys.executable, '-u', str(self.tests / 'run_suite.py')], cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        lines = []
+        def read():
+            for line in process.stdout:
+                lines.append(line)
+                if 'test_a_fast' in line and 'ok' in line:
+                    (self.tests / 'release').touch()
+        reader = threading.Thread(target=read)
+        reader.start()
+        try:
+            process.wait(timeout=15)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            reader.join(timeout=5)
+            process.stdout.close()
+        output = ''.join(lines)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertLess(output.index('test_a_fast'), output.index('FINISH '))
 
     def test_empty_discovery_fails(self):
         result = self.invoke_suite()
