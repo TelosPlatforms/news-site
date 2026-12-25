@@ -460,6 +460,36 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(self.cli().returncode, 0)
         self.assertIn("status: published", self.path.read_text())
 
+    def test_editorial_audit_holds_missing_qualitative_prior_state(self):
+        self.make("Cultured Code added ChatGPT and Claude support to Things.")
+        self.server.answers = [
+            {"status": "pass", "unsupported_claims": []},
+            {"status": "pass", "unsupported_claims": []},
+            {"status": "fail", "unsupported_claims": [
+                "The source says Things already supported Siri AI; the brief omits that prior state."]},
+        ]
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result",
+                               return_value=("Things added ChatGPT and Claude support. "
+                                             "It has supported Siri AI since September.", None)):
+            self.assertEqual(fact_check.check(self.db, self.root), 0)
+        self.assertIn("status: held", self.path.read_text())
+        self.assertIn("prior state", self.path.read_text())
+        prompt = self.server.requests[2][1]["messages"][0]["content"]
+        self.assertIn("qualitative changes", prompt)
+        self.assertIn("earlier capabilities", writer.SYSTEM)
+        self.assertEqual(build.build(self.db, self.root / "index.html"), 0)
+        self.path.write_text(self.path.read_text().replace(
+            "Cultured Code added ChatGPT and Claude support to Things.",
+            "Cultured Code added ChatGPT and Claude support to Things. "
+            "Things has supported Siri AI since September."))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result",
+                               return_value=("Things added ChatGPT and Claude support. "
+                                             "It has supported Siri AI since September.", None)):
+            self.assertEqual(fact_check.check(self.db, self.root), 0)
+        self.assertIn("status: published", self.path.read_text())
+
     def test_visual_inspection_sends_images_and_fails_closed(self):
         snapshot = {"visuals": [[["start", "img", [["src", "https://example.com/image.jpg"]]]]],
                     "text": "Source evidence.", "digest": "a" * 64}
@@ -515,7 +545,9 @@ class FactCheckTests(unittest.TestCase):
         self.path.write_text(self.path.read_text().replace("status: published", "status: draft"))
         self.server.answers = [{"images": [
             {"index": 1, "description": "A graph.", "kind": "material"}]}]
-        self.assertEqual(self.cli().returncode, 1)
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 held; 0 unchanged; 0 failed", result.stdout)
         self.assertIn("manual review", self.path.read_text())
         self.assertIn("status: held", self.path.read_text())
         self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
@@ -660,12 +692,107 @@ class FactCheckTests(unittest.TestCase):
         self.assertIn("Quotation has 36 words", self.cli("held").stdout)
         self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
 
+    def test_short_brief_empty_and_legacy_length_hold(self):
+        self.make("The team announced the result.")
+        self.assertEqual(fact_check.deterministic(fact_check.parse(self.path.read_bytes())), [])
+        article = fact_check.parse(self.path.read_bytes())
+        article["body"] = "## Sources\n\n- [Feed](https://example.com/article?a=1&b=2)"
+        self.assertIn("Article has no news text.", fact_check.deterministic(article))
+        reason = "Body has 8 words; required range is 200–500 including Sources."
+        data = fact_check.with_status(fact_check.parse(self.path.read_bytes()), "held", [reason])
+        self.path.write_bytes(data)
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO article_checks VALUES (1, 'held', ?, 0)", (writer.digest(data),))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", return_value=("The team announced the result.", None)), \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "The team announced the result.")]):
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual(result.published, 1)
+        self.assertIn("status: published", self.path.read_text())
+
+    def test_automatic_substantive_hold_and_explicit_retry(self):
+        self.make("The team announced the result.")
+        reason = "Unsupported claim: the result is not supported"
+        old_length = "Body has 8 words; required range is 200–500 including Sources."
+        data = fact_check.with_status(fact_check.parse(self.path.read_bytes()), "held", [old_length, reason])
+        self.path.write_bytes(data)
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO article_checks VALUES (1, 'held', ?, 0)", (writer.digest(data),))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)) as fetch:
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+            self.assertEqual(result.unchanged, 1)
+            fetch.assert_not_called()
+            result = fact_check.check_result(self.db, self.root, quiet=True)
+        self.assertEqual(result.held, 1)
+        self.assertIn(reason, self.path.read_text())
+        self.assertNotIn(old_length, self.path.read_text())
+
+    def test_automatic_operational_hold_retries(self):
+        self.make("The team announced the result.")
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", return_value=(None, "temporary error")):
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual((result.held, result.failed), (1, 1))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)), \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "source")]):
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual(result.published, 1)
+
+    def test_visual_review_hold_is_not_automatically_rechecked(self):
+        visual = "page contains visual or embedded material that requires manual review"
+        self.make("The team announced the result.")
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", return_value=(None, visual)), \
+             mock.patch.object(fact_check, "source_fingerprints", return_value=[(self.url, "a" * 64, "source")]), \
+             mock.patch.object(fact_check, "inspect_decorative_source", return_value=(None, visual)):
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual((result.held, result.failed), (1, 0))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)) as fetch:
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+            self.assertEqual(result.unchanged, 1)
+            fetch.assert_not_called()
+            result = fact_check.check_result(self.db, self.root, quiet=True)
+        self.assertEqual(result.published, 1)
+
+    def test_visual_hold_with_other_source_failure_is_retried(self):
+        visual = "page contains visual or embedded material that requires manual review"
+        self.items.append({"source": "Other", "link": "https://example.org/other"})
+        self.make("The team announced the result.")
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", side_effect=[
+                 (None, visual), (None, "temporary error")]), \
+             mock.patch.object(fact_check, "source_fingerprints", return_value=[
+                 (self.url, "a" * 64, "source"), ("https://example.org/other", "b" * 64, "source")]), \
+             mock.patch.object(fact_check, "inspect_decorative_source", return_value=(None, visual)):
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual((result.held, result.failed), (1, 1))
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(fact_check, "fetch_page_result", side_effect=[
+                 (None, visual), ("source", None)]) as fetch, \
+             mock.patch.object(fact_check, "source_fingerprints", return_value=[
+                 (self.url, "a" * 64, "source"), ("https://example.org/other", "b" * 64, "source")]), \
+             mock.patch.object(fact_check, "inspect_decorative_source", return_value=(None, visual)):
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual((result.held, result.failed), (1, 0))
+        self.assertEqual(fetch.call_count, 2)
+        with mock.patch.object(fact_check, "fetch_page_result") as fetch:
+            result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
+        self.assertEqual(result.unchanged, 1)
+        fetch.assert_not_called()
+        self.assertIn("status: held", self.path.read_text())
+        self.assertEqual(build.build(self.db, self.root / "index.html"), 0)
+
     def test_boundaries_quotes_contractions_and_unsafe_markdown(self):
         for n in (199, 200, 500, 501):
             self.make(" ".join(["word"] * (n - 4)))
             article = fact_check.parse(self.path.read_bytes())
             reasons = fact_check.deterministic(article)
-            self.assertEqual(any("Body has" in r for r in reasons), n in (199, 501), reasons)
+            self.assertEqual(any("Body has" in r for r in reasons), n == 501, reasons)
         for n in (30, 31):
             for opening, closing in [('"', '"'), ('“', '”'), ("‘", "’"), ("'", "'")]:
                 self.make("don't " * 190 + opening + " ".join(["word"] * n) + closing)
@@ -1110,7 +1237,9 @@ subprocess.run = route
         self.url = f"http://pages.example:{self.server.server_port}/visual"
         self.items = [{"source": "Feed", "link": self.url}]
         self.make()
-        self.assertEqual(self.cli().returncode, 1)
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 held; 0 unchanged; 0 failed", result.stdout)
         self.assertIn("visual or embedded material", self.path.read_text())
         self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
         review = self.root / "review.json"

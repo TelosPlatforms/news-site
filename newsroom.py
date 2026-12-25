@@ -7,19 +7,149 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import re
+import secrets
+import signal
 import sqlite3
 import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
 
+import build
 import collector
 import fact_check
 import grouper
 import writer
-from model_client import ModelError
+from model_client import ModelClient, ModelError
+
+LOCK = collector.ROOT / "data" / "newsroom.lock"
+
+
+def article_limit():
+    value = os.environ.get("NEWS_MAX_ARTICLES_PER_RUN", "5")
+    if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
+        raise ValueError("NEWS_MAX_ARTICLES_PER_RUN must be a positive integer")
+    return int(value)
+
+
+def validate_settings():
+    limit = article_limit()
+    ModelClient()
+    return limit
+
+
+def interval(value):
+    match = re.fullmatch(r"([0-9]+)([smh])", value)
+    if not match or int(match[1]) < 1:
+        raise argparse.ArgumentTypeError("interval must be a positive integer followed by s, m or h")
+    return int(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]]
+
+
+@contextmanager
+def newsroom_lock(path=LOCK):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()} {secrets.token_hex(16)}\n"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise RuntimeError(f"newsroom lock already exists: {path}; check for a running process before removing a stale lock") from None
+    identity = os.fstat(fd)
+    initialized = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token)
+            handle.flush()
+            initialized = True
+        yield
+    finally:
+        try:
+            current = path.lstat()
+            if ((current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino)
+                    and (not initialized or path.read_text() == token)):
+                path.unlink()
+        except (OSError, UnicodeError):
+            pass
+
+
+def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_DB,
+           articles_dir=writer.DEFAULT_ARTICLES, out_path=build.DEFAULT_OUT):
+    """Run the stages once; always print a summary and return a process status."""
+    counts = [None] * 5
+    failed = False
+
+    def error(step, detail="failed"):
+        nonlocal failed
+        failed = True
+        print(f"error: {step}: {detail}", file=sys.stderr)
+
+    try:
+        limit = validate_settings()  # Both stages must accept the URL before collection.
+        sources = collector.load_sources(sources_path)
+    except (ValueError, OSError, RecursionError, ModelError) as exc:
+        error("settings", redact(str(exc)))
+    else:
+        try:
+            counts[0] = collector.collect(sources, db_path).new_items
+        except Exception:
+            error("collect")
+        if not failed:
+            try:
+                counts[1] = grouper.group(sources, db_path).new_stories
+            except ModelError as exc:
+                error("group", redact(str(exc)))
+            except Exception:
+                error("group")
+        if not failed:
+            try:
+                result = writer.write_result(db_path, articles_dir, limit=limit, quiet=True)
+                if result.available:
+                    counts[2] = result.created + result.updated
+                if result.failed:
+                    error("write")
+            except Exception:
+                error("write")
+            try:
+                result = fact_check.check_result(db_path, articles_dir, automatic=True, quiet=True)
+                if result.available:
+                    counts[3], counts[4] = result.held, result.published
+                if result.failed:
+                    error("check")
+            except Exception:
+                error("check")
+            try:
+                build.build(db_path, out_path)
+            except Exception:
+                error("build", "failed; public/ may be stale or partially updated; do not deploy until a successful rebuild")
+    values = [str(value) if value is not None else "not run" for value in counts]
+    print(f"update: {values[0]} new items; {values[1]} new stories; "
+          f"{values[2]} articles written; {values[3]} held; {values[4]} published", flush=True)
+    return int(failed)
+
+
+def run(every, *, sleep=time.sleep):
+    while True:
+        update()
+        sleep(every)
+
+
+def terminate(signum, frame):
+    raise KeyboardInterrupt
+
+
+def redact(text):
+    key = os.environ.get("NEWS_MODEL_API_KEY", "").strip()
+    return text.replace(key, "[redacted]") if key else text
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the news pipeline.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("update", help="run the complete newsroom once")
+    run_parser = subparsers.add_parser("run", help="repeat complete updates")
+    run_parser.add_argument("--every", required=True, type=interval, help="delay after each update, e.g. 10m")
 
     collect_parser = subparsers.add_parser(
         "collect", help="fetch feeds and store new items"
@@ -59,6 +189,36 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    if args.command in ("update", "run"):
+        # Feed diagnostics can include arbitrary server text. Never emit the model key.
+        class Redact(logging.Filter):
+            def filter(self, record):
+                record.msg = redact(record.getMessage())
+                record.args = ()
+                return True
+        redactor = Redact()
+        collector.logger.addFilter(redactor)
+        old_handler = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with newsroom_lock():
+                if args.command == "update":
+                    return update()
+                try:
+                    validate_settings()
+                except (ValueError, ModelError) as exc:
+                    print(f"error: settings: {redact(str(exc))}", file=sys.stderr)
+                    return 2
+                run(args.every)
+        except KeyboardInterrupt:
+            print("newsroom stopped", file=sys.stderr)
+            return 0
+        except (OSError, RuntimeError) as exc:
+            print(f"error: lock: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
+            collector.logger.removeFilter(redactor)
 
     if args.command == "write":
         return writer.write(args.db, args.articles_dir)

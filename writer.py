@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import sys
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,8 +22,8 @@ from model_client import ModelClient, ModelError, valid_host
 from page_fetch import fetch_page
 
 DEFAULT_ARTICLES = collector.ROOT / "articles"
-# Version 8 rechecks nested quotations and news-first ordering.
-CHECK_POLICY_VERSION = 8
+# Version 9 rechecks source-provided prior states for qualitative changes.
+CHECK_POLICY_VERSION = 9
 SYSTEM = (
     "Write a short original news article using only the supplied sources. "
     "Use your own words, quote at most one short sentence per source, and link every source. "
@@ -34,8 +35,10 @@ SYSTEM = (
     "when it happened using only the source's evidence, and make the review framing clear. "
     "Explain the relevant limitations of earlier "
     "practice that a change addresses when supplied, not just alternative techniques. "
-    "When reporting a change or test result, include material test inputs and constraints "
-    "and the previous value or experimental baseline if supplied, and accurately distinguish "
+    "When reporting a change, say what existed before, including earlier capabilities "
+    "or practices if supplied, even when there are no numbers. For test results include "
+    "material test inputs and constraints and the previous value or experimental baseline "
+    "if supplied, and accurately distinguish "
     "what each number measures. When the measured result is the news, put the main "
     "result and its baseline in the opening before explaining how the technology works. "
     "When reporting a recommendation, connect all source-provided material usage conditions "
@@ -48,7 +51,6 @@ SYSTEM = (
     "Return only a JSON object with a concise title and a Markdown body, without front matter. "
     "Use plain paragraphs with ordinary [name](url) links; no headings, lists, code blocks, "
     "tables, images, HTML or reference links. "
-    "Aim for 200–500 words including a sources list when the sources support it. "
     "Write only as much as the sources support, up to 500 words including a sources list. "
     "A thin source makes a short brief; do not pad the article."
 )
@@ -87,6 +89,11 @@ def open_database(path):
         connection.execute("CREATE TABLE IF NOT EXISTS article_check_findings ("
                            "story_id INTEGER PRIMARY KEY REFERENCES stories(id), "
                            "digest TEXT NOT NULL, findings TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS article_manual_review ("
+                           "story_id INTEGER PRIMARY KEY REFERENCES stories(id), digest TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS article_source_fingerprints ("
+                           "story_id INTEGER PRIMARY KEY REFERENCES stories(id), "
+                           "article_digest TEXT NOT NULL, fingerprints TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS checker_policy ("
                            "id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL)")
         # Serialize policy upgrades with check/build. A previously checked digest
@@ -634,18 +641,28 @@ def prepare(db, story_id, directory, config):
         raise
 
 
-def write(db_path, articles_dir):
+@dataclass
+class WriteResult:
+    created: int = 0
+    updated: int = 0
+    failed: int = 0
+    available: bool = True
+    exit_code: int = 0
+
+
+def write_result(db_path, articles_dir, *, limit=None, quiet=False):
     try:
         config = ModelClient()
     except ModelError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return WriteResult(failed=1, available=False, exit_code=2)
     try:
         db = open_database(db_path)
     except WriteError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return WriteResult(failed=1, available=False, exit_code=1)
     counts = {"created": 0, "updated": 0, "failed": 0}
+    available = True
     failed = set()
 
     def report(story_id, exc):
@@ -656,32 +673,52 @@ def write(db_path, articles_dir):
         counts["failed"] += 1
 
     try:
-        for (story_id,) in db.execute("SELECT story_id FROM pending_writes ORDER BY story_id").fetchall():
-            try:
-                result = finalize(db, story_id)
-                if result:
-                    counts[result] += 1
-            except (WriteError, sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
-                report(story_id, exc)
-        stories = db.execute("SELECT id FROM stories WHERE ready_to_write = 1 OR needs_update = 1 ORDER BY id").fetchall()
-        for (story_id,) in stories:
+        pending = {row[0] for row in db.execute("SELECT story_id FROM pending_writes")}
+        stories = {row[0] for row in db.execute(
+            "SELECT id FROM stories WHERE ready_to_write = 1 OR needs_update = 1")} | pending
+        if limit is not None:
+            db.execute("CREATE TABLE IF NOT EXISTS writer_scheduler "
+                       "(id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL)")
+            db.commit()
+            row = db.execute("SELECT cursor FROM writer_scheduler WHERE id=1").fetchone()
+            cursor = row[0] if row else 0
+            stories = [(sid, sid in pending) for sid in
+                       sorted(stories, key=lambda sid: (sid <= cursor, sid))[:limit]]
+        else:
+            # Preserve the standalone command's recovery-first behavior.
+            stories = ([(sid, True) for sid in sorted(pending)] +
+                       [(sid, False) for sid in sorted(stories)])
+        for story_id, recovery in stories:
             if story_id in failed:
                 continue
             try:
-                if prepare(db, story_id, articles_dir, config):
+                if limit is not None:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("INSERT INTO writer_scheduler VALUES (1, ?) "
+                               "ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor", (story_id,))
+                    db.commit()
+                if recovery or prepare(db, story_id, articles_dir, config):
                     result = finalize(db, story_id)
                     if result:
                         counts[result] += 1
             except (WriteError, sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as exc:
+                db.rollback()
                 report(story_id, exc)
     except sqlite3.Error:
         print("error: database error", file=sys.stderr)
-        return 1
+        counts["failed"] += 1
+        available = False
     finally:
         db.close()
-    print(f"write: {counts['created']} created; {counts['updated']} updated; {counts['failed']} failed")
+    if not quiet:
+        print(f"write: {counts['created']} created; {counts['updated']} updated; {counts['failed']} failed")
     if counts["created"] or counts["updated"]:
         print("review: compare each new or rewritten article with its complete sources, "
               "including charts; correct missing baselines and other errors before "
               "running check", file=sys.stderr)
-    return int(bool(counts["failed"]))
+    return WriteResult(**counts, available=available)
+
+
+def write(db_path, articles_dir):
+    result = write_result(db_path, articles_dir)
+    return result.exit_code or int(bool(result.failed))
