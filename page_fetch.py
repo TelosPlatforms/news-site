@@ -28,6 +28,14 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 # Exact inline UI glyphs inspected on these publishers. A changed glyph or an
 # SVG merely calling itself an icon is not automatically considered decorative.
 UI_GLYPHS = {
+    "www.theverge.com": {
+        "ccb22c63f4a4d96a642c9fec164e26abf2554b0eb3d74e26c05e2fb3e58032a8",
+        "10a464f85fa7e66ba8ba188b341575bb2f70937bfd2c04131a92aa84e56b4b4f",
+        "db714e9e1569b21bea52dce8fe3bf756c0060a0ec6a4b7d3913bd0cc75db8f76",
+        "fd26631131dedced83341d49110116aa2ed3eaeb2af59f3f2507a1a4a0807cc5",
+        "d703e692b997d645b14f6099555361ceb3db9eb7bd2657796f0571b627177ac6",
+        "668280c3480f6030ec5a67e3d5b4d6b5093fdb6a96fa22db25876bc15350aeee",
+    },
     "techcrunch.com": {
         "6e8feca332080d12f3356053b6e25c5aad223ec730753496278498b7836a1a27",
     },
@@ -266,9 +274,9 @@ class Visuals(HTMLParser):
                  and "upper-deck__icon" in self.ancestors[-1][1]
                  and self.ancestors[-2][0] == "div"
                  and "upper-deck" in self.ancestors[-2][1])
-        # Recognizable interface controls contain glyphs, not article evidence.
-        # Unknown buttons and explicitly labelled charts remain subject to review.
-        if (tag == "svg" and (badge or any(self.control_buttons)) and
+        # Preserve Verge control glyphs for exact-record recognition and fingerprinting.
+        # Other publishers retain their existing control behavior.
+        if (tag == "svg" and (badge or (self.publisher != "www.theverge.com" and any(self.control_buttons))) and
                 not re.search(r"chart|graph|plot|data|diagram", " ".join(
                     attrs.get(k) or "" for k in ("class", "id", "aria-label", "role")), re.I)):
             self.hidden_tag, self.hidden_depth = tag, 1
@@ -317,6 +325,32 @@ class Visuals(HTMLParser):
             self.capture.append(["text", data])
 
 
+def verge_image_family(url):
+    """Recognize the observed CDN transformation, preserving crop and path."""
+    if any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        return None
+    try:
+        p = urllib.parse.urlsplit(url)
+        if (p.scheme != "https" or p.netloc != "platform.theverge.com"
+                or not p.path.startswith("/") or "#" in url):
+            return None
+        # Restrict syntax as well as values: encoded keys, duplicates, extra
+        # parameters and ambiguous encodings are not known transformations.
+        fields = p.query.split("&")
+        if len(fields) != 4 or any("=" not in field for field in fields):
+            return None
+        pairs = [field.split("=", 1) for field in fields]
+        params = dict(pairs)
+        if (len(params) != 4 or set(params) != {"quality", "strip", "crop", "w"}
+                or params["quality"] != "90" or params["strip"] != "all"
+                or not re.fullmatch(r"[0-9]+(?:%2C[0-9]+){3}", params["crop"])
+                or not re.fullmatch(r"[1-9][0-9]{0,5}", params["w"])):
+            return None
+        return (p.path, params["crop"]), int(params["w"])
+    except ValueError:
+        return None
+
+
 def decorative_images(visuals, page_url):
     """Return raster URLs eligible for visual inspection, or None if uncertain.
 
@@ -325,6 +359,7 @@ def decorative_images(visuals, page_url):
     """
     publisher = (urllib.parse.urlsplit(page_url).hostname or "").lower()
     images = []
+    verge_families = {}
     for record in visuals:
         _, tag, pairs = record[0]
         attrs = dict(pairs)
@@ -344,6 +379,37 @@ def decorative_images(visuals, page_url):
             return None
         candidates = []
         srcset = attrs.get("srcset")
+        if publisher == "www.theverge.com":
+            original = verge_image_family(src)
+            if original is None:
+                return None
+            choices = [(src, original[1])]
+            descriptors = set()
+            descriptor_type = None
+            if srcset is not None:
+                for entry in srcset.split(","):
+                    match = re.fullmatch(r"\s*(\S+)\s+([1-9][0-9]*w|(?:[1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)x)\s*", entry)
+                    if not match:
+                        return None
+                    candidate, descriptor = match.groups()
+                    family = verge_image_family(candidate)
+                    if (family is None or family[0] != original[0]
+                            or descriptor in descriptors
+                            or (descriptor_type and descriptor_type != descriptor[-1])
+                            or (descriptor.endswith("w") and int(descriptor[:-1]) != family[1])):
+                        return None
+                    descriptors.add(descriptor)
+                    descriptor_type = descriptor[-1]
+                    choices.append((candidate, family[1]))
+            best = max(choices, key=lambda item: item[1])
+            previous = verge_families.get(original[0])
+            if previous is None:
+                verge_families[original[0]] = (len(images), best[1])
+                images.append(best[0])
+            elif best[1] > previous[1]:
+                images[previous[0]] = best[0]
+                verge_families[original[0]] = (previous[0], best[1])
+            continue
         if srcset:
             for entry in srcset.split(", "):
                 match = re.fullmatch(r"(\S+)\s+\d+[wx]", entry.strip())
@@ -576,7 +642,7 @@ def fetch(url, strict=False, reviewed_digest=None, snapshot=False):
             raise ValueError("empty page")
         if strict:
             # Version the fingerprint: older snapshots may have missed visuals.
-            evidence = json.dumps(["visuals-v3", result, visuals.visuals], ensure_ascii=True, separators=(",", ":"))
+            evidence = json.dumps(["visuals-v4", result, visuals.visuals], ensure_ascii=True, separators=(",", ":"))
             digest = hashlib.sha256(evidence.encode("ascii")).hexdigest()
         if strict and reviewed_digest is not None and reviewed_digest != digest:
             raise ValueError("source changed since visual review")
