@@ -1,0 +1,102 @@
+:root {
+  color-scheme: light;
+  --ground: #f3f6f5;
+  --ink: #182a31;
+  --muted: #475e65;
+  --link: #075c5c;
+  --link-hover: #003f40;
+  --rule: #c3d0ce;
+  --focus: #075c5c;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 1.0625rem;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+main {
+  width: min(100% - 3rem, 60ch);
+  margin: 0 auto;
+  padding-bottom: 4rem;
+}
+
+::selection { background: #c8e4df; color: var(--ink); }
+
+a {
+  color: var(--link);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+
+a:hover { color: var(--link-hover); text-decoration-thickness: 2px; }
+a:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
+
+.masthead {
+  border-bottom: 1px solid var(--rule);
+  padding: 1.5rem 0 1rem;
+}
+
+.masthead h1, .masthead nav {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.story {
+  padding: 2rem 0 2.5rem;
+  border-bottom: 1px solid var(--rule);
+}
+
+.story h1, .story h2 {
+  margin: 0;
+  font-size: 1.75rem;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.story h2 a { text-decoration-thickness: 1px; }
+.story .meta {
+  margin: 0.65rem 0 1.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.story p { margin: 0 0 1.15rem; text-wrap: pretty; }
+.story blockquote {
+  margin: 1.5rem 0;
+  padding: 0.25rem 1rem;
+  border-left: 3px solid var(--rule);
+}
+.story blockquote p:last-child { margin-bottom: 0; }
+.story ul, .story ol { padding-left: 1.5rem; }
+.story li + li { margin-top: 0.35rem; }
+
+.story .sources { margin-top: 2rem; }
+.story .sources h2, .story .sources h3 {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+  line-height: 1.4;
+  letter-spacing: normal;
+}
+.story .sources ul { margin: 0; }
+
+.empty { margin: 2rem 0; color: var(--muted); }
+
+@media (max-width: 480px) {
+  main { width: calc(100% - 2rem); }
+  .masthead { padding-top: 1.25rem; }
+  .story { padding: 1.5rem 0 2rem; }
+  .story h1, .story h2 { font-size: 1.5rem; }
+}

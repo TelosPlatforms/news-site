@@ -71,17 +71,77 @@ class BuildTests(unittest.TestCase):
         rss = ET.parse(self.out.parent / "feed.xml")
         self.assertEqual(len(rss.findall("./channel/item")), 30)
 
-    def test_headline_navigation_precedes_full_stories(self):
+    def test_single_headlines_precede_complete_stories(self):
         for sid in range(1, 5):
             self.add(sid, f"Story {sid}", f"2026-01-0{sid}T00:00:00Z")
         page = self.page()
-        nav = page[page.index('<nav aria-label="Headlines">'):page.index("</nav>")]
-        self.assertEqual([nav.index(f"Story {sid}") for sid in (4, 3, 2, 1)],
-                         sorted(nav.index(f"Story {sid}") for sid in (4, 3, 2, 1)))
+        self.assertNotIn('aria-label="Headlines"', page)
+        self.assertNotIn("<ol>", page)
+        self.assertEqual([page.index(f"Story {sid}") for sid in (4, 3, 2, 1)],
+                         sorted(page.index(f"Story {sid}") for sid in (4, 3, 2, 1)))
         for sid in range(1, 5):
-            self.assertIn(f'href="#story-{sid}"', nav)
-            self.assertIn(f'<article id="story-{sid}">', page)
-        self.assertLess(page.index("Story 1"), page.index("<p>fact"))
+            self.assertEqual(page.count(f"Story {sid}"), 1)
+            self.assertIn(f'<article id="story-{sid}" class="story">', page)
+            story = page[page.index(f'<article id="story-{sid}"'):].split("</article>")[0]
+            self.assertIn(f'href="articles/{sid}.html"', story)
+            self.assertLess(story.index("<p>fact"), story.index("<h3>Sources</h3>"))
+            self.assertIn(f'<a href="https://example.com/{sid}">Source</a>', story)
+
+    def test_shared_styles_empty_state_and_custom_index_link(self):
+        self.out = self.root / "site" / "daily news.html"
+        empty = self.page()
+        stylesheet = build.STYLESHEET.read_text(encoding="utf-8")
+        self.assertIn(f"<style>\n{stylesheet}\n</style>", empty)
+        self.assertIn('<p class="empty">No checked articles yet.</p>', empty)
+        self.add(1, "A headline", "2026-01-01T00:00:00Z")
+        page = self.page()
+        article = (self.out.parent / "articles/1.html").read_text()
+        for output in (page, article):
+            self.assertIn(f"<style>\n{stylesheet}\n</style>", output)
+            self.assertIn('class="sources"', output)
+            self.assertIn('class="meta"', output)
+        self.assertIn('href="../daily%20news.html">News</a>', article)
+        self.assertIn("a:focus-visible", stylesheet)
+        self.assertIn("overflow-wrap: anywhere", stylesheet)
+
+    def test_long_and_escaped_titles_and_source_links(self):
+        title = '<A & B> ' + 'long' * 100
+        path = self.add(1, title, "2026-01-01T00:00:00Z")
+        link = "https://example.com/" + "x" * 400 + "?a=1&b=2"
+        data = path.read_bytes().replace(b"https://example.com/1", link.encode())
+        path.write_bytes(data)
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("UPDATE article_checks SET digest=?", (writer.digest(data),))
+            db.execute("UPDATE items SET link=?", (link,))
+        page = self.page()
+        article = (self.out.parent / "articles/1.html").read_text()
+        for output in (page, article):
+            self.assertIn("&lt;A &amp; B&gt;", output)
+            self.assertIn('href="' + link.replace("&", "&amp;") + '"', output)
+
+    def test_missing_or_unreadable_stylesheet_does_not_change_output(self):
+        self.add(1, "First", "2026-01-01T00:00:00Z")
+        self.page()
+        files = [self.out, self.out.parent / "feed.xml", self.out.parent / build.MANIFEST,
+                 self.out.parent / "articles/1.html"]
+        before = {path: path.read_bytes() for path in files}
+        for failure in (FileNotFoundError("missing"), PermissionError("unreadable")):
+            with self.subTest(failure=failure), \
+                 mock.patch.object(Path, "read_text", side_effect=failure), \
+                 mock.patch("sys.stderr") as stderr:
+                self.assertEqual(build.main(["--db", str(self.dbpath), "--out", str(self.out)]), 1)
+                self.assertIn("cannot read stylesheet", stderr.write.call_args_list[0].args[0])
+            self.assertEqual(before, {path: path.read_bytes() for path in files})
+
+    def test_updated_label_is_preserved_on_article(self):
+        path = self.add(1, "Updated", "2026-01-01T00:00:00Z")
+        data = path.read_bytes().replace(b"updated: null", b'updated: "2026-01-02T12:00:00Z"')
+        path.write_bytes(data)
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("UPDATE article_checks SET digest=?", (writer.digest(data),))
+        self.page()
+        article = (self.out.parent / "articles/1.html").read_text()
+        self.assertIn('Draft updated <time datetime="2026-01-02T12:00:00Z">', article)
 
     def test_changed_missing_pending_and_hand_published_are_excluded(self):
         path = self.add(1, "Checked", "2026-01-01T00:00:00Z")
