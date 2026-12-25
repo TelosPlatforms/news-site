@@ -58,9 +58,10 @@ The standalone `write` command remains unlimited.
 
 `update` runs collect, group, write, check and build in that order and prints
 one line: `update: N new items; N new stories; N articles written; N held;
-N published`. Written includes successful creations and rewrites; held and
-published count this check, not the site's totals. Counts say `not run` if a
-stage could not start; completed work is still counted after individual story
+N published`. Written includes successful creations and rewrites; held counts
+holds produced by this check, and published counts newly checked drafts,
+rewrites and recoveries from holds, not successful revalidations or site totals.
+Counts say `not run` if a stage could not start; completed work is still counted after individual story
 failures. Skipped feeds are warnings. Fatal collection or grouping errors stop
 later stages; after writer or checker errors the remaining stages still run
 where possible, without making unchecked content eligible. Errors go to stderr
@@ -70,9 +71,9 @@ update still runs every stage and grouping's model availability probe. Queued
 stories, pending writes and retryable operational holds can still need work.
 For published articles, each update re-fetches the checked source evidence and
 compares its text and visible-evidence fingerprint to the last successful
-automated check. Changed or unavailable evidence withdraws the old digest
-before rechecking; an unavailable source is held and reported as an operational
-failure. Publications without an automated fingerprint are rechecked once.
+check, whether automated or editor-reviewed. Changed or unavailable evidence
+withdraws the old digest before rechecking; an unavailable source is held and reported as an operational
+failure. Publications without a saved fingerprint are rechecked once.
 Unchanged evidence needs no checker model call. Fingerprints cannot detect
 changes to remotely served image or video bytes when the page references remain
 the same; a human must review visual material and source changes.
@@ -391,8 +392,9 @@ mapping paths, even if `--articles-dir` changes. `check` uses the shared
 [model settings](#model-settings) and refusal handling. An invalid model URL
 with all settings present fails before opening the database, even on an empty
 queue. Missing settings cause a hold only if a model is needed; an empty queue
-and an unchanged checked publication do not call the model. `held` needs no
-model settings. `check` prints published, held, unchanged and failed counts. It exits
+and a checked publication with unchanged source evidence do not call the model.
+Both standalone and automatic checks re-fetch published source evidence. `held`
+needs no model settings. `check` prints published, held, unchanged and failed counts. It exits
 0 for successful checks including ordinary holds; database, filesystem, source
 fetch and model operational failures exit 1. Malformed front matter cannot be
 safely updated and is reported as an error. Other articles continue.
@@ -463,9 +465,13 @@ the same extracted text and visual references or inline content before
 using the review; unrelated markup can change, although changed visible visuals
 anywhere on the page require a new review. Snapshots from earlier visual-gate
 versions must be captured and reviewed again. Reviews cannot be reused for a
-different draft, even if the source is the same. It supplies the extract
-and notes to the model, which still
-checks the article; a review does not authorize publication by itself. Repeat
+different draft, even if the source is the same. It supplies the extract and
+labeled notes to the model, while keeping the raw text separate for evidence
+comparison. The model still checks the article; a review does not authorize
+publication by itself. A successful
+check saves the installed article digest and verified source fingerprints, so
+later updates keep it published only while the article and all source evidence
+still match. Repeat
 `--reviewed-source` for multiple sources. Changed pages require a new snapshot
 and review; transient remote images, videos and embeds can change independently
 of HTML and must also be checked by the editor. Treat the JSON files as trusted
@@ -661,8 +667,9 @@ Checker tests cover passing and unsupported claims, missing links, quotation
 and length boundaries, malformed results and holds with a fake model; build
 tests cover checked digests, escaping and ordering. Update tests run the CLI
 with saved RSS and Atom feeds and a local fake model, including a settled
-second update, capped creations and rewrites, partial-failure withdrawal,
-unavailable counts and locking. No model key is needed.
+second update, editor approval and evidence changes, capped creations and
+rewrites, partial-failure withdrawal, unavailable counts and locking. No model
+key is needed.
 
 ## Layout
 

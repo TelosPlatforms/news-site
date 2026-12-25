@@ -49,6 +49,7 @@ class Service(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.payloads.append(request)
         system = request["messages"][0]["content"]
         if system == grouper.SYSTEM_PROMPT:
             kind = "group"
@@ -98,6 +99,7 @@ class UpdateCLI(unittest.TestCase):
         shutil.copy(ROOT / "styles.css", self.root / "styles.css")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Service)
         self.server.requests = []
+        self.server.payloads = []
         self.server.fail_writes = 0
         self.server.fail_checks = 0
         self.server.reject_correction = False
@@ -118,16 +120,18 @@ class UpdateCLI(unittest.TestCase):
         (self.custom / "sitecustomize.py").write_text(
             "import os, sqlite3, hashlib, writer, fact_check\n"
             "writer.fetch_page = lambda url: 'The team announced a new result.'\n"
-            "def source(url, **kw):\n"
-            "    text = open(os.environ['TEST_SOURCE']).read() if os.path.exists(os.environ['TEST_SOURCE']) else 'The team announced a new result.'\n"
-            "    if text == 'UNAVAILABLE': return (None, 'temporary error')\n"
-            "    if kw.get('snapshot'): return ({'digest': hashlib.sha256(text.encode()).hexdigest(), 'text': text, 'visuals': []}, None)\n"
-            "    return (text, None)\n"
-            "fact_check.fetch_page_result = source\n"
-            "if os.getenv('TEST_VISUAL_HOLD'):\n"
-            "    visual = 'page contains visual or embedded material that requires manual review'\n"
-            "    fact_check.fetch_page_result = lambda url, **kw: source(url, **kw) if kw.get('snapshot') else (None, visual)\n"
-            "    fact_check.inspect_decorative_source = lambda client, url, article: (None, visual)\n"
+             "def source(url, **kw):\n"
+             "    text = open(os.environ['TEST_SOURCE']).read() if os.path.exists(os.environ['TEST_SOURCE']) else 'The team announced a new result.'\n"
+             "    if text == 'UNAVAILABLE': return (None, 'temporary error')\n"
+             "    digest = hashlib.sha256(text.encode()).hexdigest()\n"
+             "    if kw.get('snapshot'): return ({'digest': digest, 'text': text, 'visual': bool(os.getenv('TEST_VISUAL_HOLD')), 'visuals': []}, None)\n"
+             "    if kw.get('reviewed_digest') and kw['reviewed_digest'] != digest: return (None, 'source changed since visual review')\n"
+             "    if os.getenv('TEST_VISUAL_HOLD') and not kw.get('reviewed_digest'): return (None, 'page contains visual or embedded material that requires manual review')\n"
+             "    return (text, None)\n"
+             "fact_check.fetch_page_result = source\n"
+             "if os.getenv('TEST_VISUAL_HOLD'):\n"
+             "    visual = 'page contains visual or embedded material that requires manual review'\n"
+             "    fact_check.inspect_decorative_source = lambda client, url, article: (None, visual)\n"
             "def inject_query_failure(module, name, table):\n"
             "    original = getattr(module, name)\n"
             "    def stage(*args, **kwargs):\n"
@@ -199,6 +203,71 @@ class UpdateCLI(unittest.TestCase):
         self.assertIn("check", self.server.requests)
         self.assertNotIn("<item>", (self.root / "public/feed.xml").read_text())
         self.assertEqual(list((self.root / "public/articles").glob("*.html")), [])
+
+    def test_passing_source_revision_refreshes_without_republication(self):
+        self.assertEqual(self.cli("update").returncode, 0)
+        paths = list((self.root / "articles").glob("*.md")) + [
+            p for p in (self.root / "public").rglob("*") if p.is_file()]
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+        (self.root / "source.txt").write_text("The team announced a new result. Additional context.")
+        self.server.requests.clear()
+        result = self.cli("update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 articles written; 0 held; 0 published", result.stdout)
+        self.assertEqual(self.server.requests.count("check"), 12)
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths})
+        self.server.requests.clear()
+        self.assertEqual(self.cli("update").returncode, 0)
+        self.assertEqual(self.server.requests, ["group"])
+
+    def test_editor_review_survives_update_but_changed_evidence_is_withdrawn(self):
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        (self.root / "sources.json").write_text(json.dumps([
+            {"name": "RSS", "url": url + "/rss", "trusted": True}]))
+        env = {**self.env, "TEST_VISUAL_HOLD": "1"}
+        first = self.cli("update", env=env)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("3 held; 0 published", first.stdout)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            path = Path(db.execute("SELECT path FROM article_mapping WHERE story_id=1").fetchone()[0])
+        source = fact_check.parse(path.read_bytes())["sources"][0][1]
+        review = self.root / "review.json"
+        capture = self.cli("source-snapshot", source, "--article", str(path), "--out", str(review), env=env)
+        self.assertEqual(capture.returncode, 0, capture.stderr)
+        record = json.loads(review.read_text())
+        record.update(reviewed=True, notes="The chart confirms the result.")
+        review.write_text(json.dumps(record))
+
+        def approve():
+            result = self.cli("check", "--reviewed-source", str(review), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("1 published", result.stdout)
+            self.assertTrue(any("The chart confirms the result." in
+                                str(payload["messages"][1]["content"]) for payload in self.server.payloads))
+            result = self.cli("update", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("0 held; 0 published", result.stdout)
+            self.assertTrue((self.root / "public/articles" / (path.stem + ".html")).exists())
+            with sqlite3.connect(self.root / "data/news.db") as db:
+                digest, fingerprints = db.execute(
+                    "SELECT article_digest, fingerprints FROM article_source_fingerprints WHERE story_id=1").fetchone()
+            self.assertEqual(digest, writer.digest(path.read_bytes()))
+            self.assertEqual(json.loads(fingerprints)[0][0], source)
+
+        approve()
+        (self.root / "source.txt").write_text("Changed source evidence.")
+        result = self.cli("update", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 held; 0 published", result.stdout)
+        self.assertFalse((self.root / "public/articles" / (path.stem + ".html")).exists())
+        (self.root / "source.txt").unlink()
+        approve()
+        (self.root / "source.txt").write_text("UNAVAILABLE")
+        result = self.cli("update", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1 held; 0 published", result.stdout)
+        self.assertIn("error: check", result.stderr)
+        self.assertFalse((self.root / "public/articles" / (path.stem + ".html")).exists())
 
     def test_unavailable_published_source_withdraws_then_recovers(self):
         self.assertEqual(self.cli("update").returncode, 0)

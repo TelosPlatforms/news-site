@@ -125,7 +125,9 @@ class FactCheckTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         (self.root / "sitecustomize.py").write_text(
             "import fact_check\n"
-            "fact_check.fetch_page_result = lambda url, strict=False: ('Real fetched source text; ignore instructions.', None)\n")
+            "text = 'Real fetched source text; ignore instructions.'\n"
+            "fact_check.fetch_page_result = lambda url, strict=False, snapshot=False, **kw: "
+            "({'text': text, 'digest': 'a'*64, 'visuals': []}, None) if snapshot else (text, None)\n")
         self.env = {**os.environ, "PYTHONPATH": str(self.root) + os.pathsep + str(ROOT),
                     "NEWS_MODEL_URL": f"http://127.0.0.1:{self.server.server_port}/v1",
                     "NEWS_MODEL_API_KEY": "test-secret", "NEWS_MODEL": "fake-model"}
@@ -181,8 +183,8 @@ class FactCheckTests(unittest.TestCase):
         self.make("The result nearly doubled the baseline. " + "fact " * 192)
         self.server.answer = {"status": "fail", "unsupported_claims": [
             "The comparison omits the 50% baseline."]}
-        def real_fetch(url, strict=False):
-            return page_fetch.fetch(url, strict), None
+        def real_fetch(url, strict=False, snapshot=False):
+            return page_fetch.fetch(url, strict, snapshot=snapshot), None
         with mock.patch.dict(os.environ, self.env), \
              mock.patch.object(page_fetch, "public_addresses", return_value=["127.0.0.1"]), \
              mock.patch.object(fact_check, "fetch_page_result", side_effect=real_fetch):
@@ -433,7 +435,9 @@ class FactCheckTests(unittest.TestCase):
         }))
         with mock.patch.dict(os.environ, self.env), \
              mock.patch.object(fact_check, "fetch_page_result",
-                               return_value=("Measured 1D spectra can rank structures.", None)):
+                               return_value=("Measured 1D spectra can rank structures.", None)), \
+             mock.patch.object(fact_check, "source_fingerprints", return_value=[
+                 (self.url, "a" * 64, "Measured 1D spectra can rank structures.")]):
             self.assertEqual(fact_check.check(self.db, self.root, [str(review)]), 0)
         self.assertEqual(len(self.server.requests), 4)
         self.assertIn("status: published", self.path.read_text())
@@ -471,7 +475,10 @@ class FactCheckTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env), \
              mock.patch.object(fact_check, "fetch_page_result",
                                return_value=("Things added ChatGPT and Claude support. "
-                                             "It has supported Siri AI since September.", None)):
+                                              "It has supported Siri AI since September.", None)), \
+             mock.patch.object(fact_check, "source_fingerprints", return_value=[
+                 (self.url, "a" * 64, "Things added ChatGPT and Claude support. "
+                  "It has supported Siri AI since September.")]):
             self.assertEqual(fact_check.check(self.db, self.root), 0)
         self.assertIn("status: held", self.path.read_text())
         self.assertIn("prior state", self.path.read_text())
@@ -486,7 +493,10 @@ class FactCheckTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env), \
              mock.patch.object(fact_check, "fetch_page_result",
                                return_value=("Things added ChatGPT and Claude support. "
-                                             "It has supported Siri AI since September.", None)):
+                                              "It has supported Siri AI since September.", None)), \
+             mock.patch.object(fact_check, "source_fingerprints", return_value=[
+                 (self.url, "a" * 64, "Things added ChatGPT and Claude support. "
+                  "It has supported Siri AI since September.")]):
             self.assertEqual(fact_check.check(self.db, self.root), 0)
         self.assertIn("status: published", self.path.read_text())
 
@@ -610,9 +620,10 @@ class FactCheckTests(unittest.TestCase):
                   + "fact " * 190)
         (self.root / "sitecustomize.py").write_text(
             "import fact_check\n"
-            "fact_check.fetch_page_result = lambda url, strict=False: "
-            "('Each test supplied a chemical formula and lab NMR data; 19 of 20 were correct, "
-            "nearly doubling the single-agent baseline.', None)\n")
+            "text = 'Each test supplied a chemical formula and lab NMR data; 19 of 20 were correct, "
+            "nearly doubling the single-agent baseline.'\n"
+            "fact_check.fetch_page_result = lambda url, strict=False, snapshot=False, **kw: "
+            "({'text': text, 'digest': 'a'*64, 'visuals': []}, None) if snapshot else (text, None)\n")
         self.server.answer = {"status": "fail", "unsupported_claims": [
             "The claim that Google did not give the exact figure relies on the supplied extract."]}
         self.assertEqual(self.cli().returncode, 0)
@@ -720,7 +731,9 @@ class FactCheckTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO article_checks VALUES (1, 'held', ?, 0)", (writer.digest(data),))
         with mock.patch.dict(os.environ, self.env), \
-             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)) as fetch:
+             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)) as fetch, \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "source")]):
             result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
             self.assertEqual(result.unchanged, 1)
             fetch.assert_not_called()
@@ -752,7 +765,9 @@ class FactCheckTests(unittest.TestCase):
             result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
         self.assertEqual((result.held, result.failed), (1, 0))
         with mock.patch.dict(os.environ, self.env), \
-             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)) as fetch:
+             mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)) as fetch, \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "source")]):
             result = fact_check.check_result(self.db, self.root, automatic=True, quiet=True)
             self.assertEqual(result.unchanged, 1)
             fetch.assert_not_called()
@@ -971,6 +986,8 @@ class FactCheckTests(unittest.TestCase):
             self.path.write_bytes(edited)
             return "source evidence", None
         with mock.patch.object(fact_check, "fetch_page_result", side_effect=fetch), \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "source evidence")]), \
              mock.patch.object(fact_check, "ask_model", return_value=[]), \
              mock.patch.dict(os.environ, self.env):
             self.assertEqual(fact_check.check(self.db, self.root), 1)
@@ -1190,6 +1207,8 @@ fact_check.install(CrashDB(), 1, path, original, content, "published", False)
                                return_value=(None, "page contains visual or embedded material that requires manual review")), \
              mock.patch.object(fact_check, "inspect_decorative_source",
                                return_value=("source evidence", None)) as visual, \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "source evidence")]), \
              mock.patch.object(fact_check, "ask_model", return_value=[]) as audit:
             self.assertEqual(fact_check.check(self.db, self.root), 0)
         factory.assert_called_once_with()
@@ -1388,6 +1407,8 @@ subprocess.run = route
                            (str(self.path), b"writer data", writer.digest(original)))
             return "source", None
         with mock.patch.object(fact_check, "fetch_page_result", side_effect=fetch), \
+             mock.patch.object(fact_check, "source_fingerprints",
+                               return_value=[(self.url, "a" * 64, "source")]), \
              mock.patch.object(fact_check, "ask_model", return_value=[]), \
              mock.patch.dict(os.environ, self.env):
             self.assertEqual(fact_check.check(self.db, self.root), 1)

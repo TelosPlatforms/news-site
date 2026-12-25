@@ -694,6 +694,27 @@ def source_fingerprints(article):
     return snapshots
 
 
+def restore_publication(db, story_id, path, data, fingerprints):
+    """Restore an invalidated publication only while its file and mapping match."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if (db.execute("SELECT path FROM article_mapping WHERE story_id=?", (story_id,)).fetchone() != (str(path),)
+                or db.execute("SELECT 1 FROM pending_writes WHERE story_id=?", (story_id,)).fetchone()
+                or db.execute("SELECT verdict FROM article_checks WHERE story_id=?", (story_id,)).fetchone()
+                != ("checking",)
+                or writer.read_target(path) != data):
+            raise writer.WriteError("article changed during checking; retry")
+        digest = writer.digest(data)
+        db.execute("INSERT INTO article_source_fingerprints VALUES (?, ?, ?) "
+                   "ON CONFLICT(story_id) DO UPDATE SET article_digest=excluded.article_digest, "
+                   "fingerprints=excluded.fingerprints", (story_id, digest, json.dumps(fingerprints)))
+        db.execute("UPDATE article_checks SET verdict='published', digest=? WHERE story_id=?", (digest, story_id))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
 def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=False, quiet=False):
     del articles_dir  # Existing absolute mappings always win.
     client = None
@@ -740,11 +761,7 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                 ever = bool(ever) or article.get("status") == "published"
                 published_unchanged = (verdict == "published" and digest == writer.digest(data)
                                        and article.get("status") == "published")
-                snapshots = None
                 if published_unchanged:
-                    if not automatic:
-                        counts["unchanged"] += 1
-                        continue
                     saved = db.execute("SELECT fingerprints FROM article_source_fingerprints "
                                        "WHERE story_id=? AND article_digest=?", (sid, digest)).fetchone()
                     # Invalidate before fetching. Even a crash or unexpected
@@ -754,11 +771,11 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                     snapshots = source_fingerprints(article)
                     fingerprint = [[url, source_digest] for url, source_digest, _ in snapshots] if snapshots else None
                     if saved and fingerprint is not None and json.loads(saved[0]) == fingerprint:
-                        db.execute("UPDATE article_checks SET verdict='published', digest=? WHERE story_id=?",
-                                   (digest, sid))
-                        db.commit()
+                        restore_publication(db, sid, path, data, fingerprint)
                         counts["unchanged"] += 1
                         continue
+                else:
+                    snapshots = None
                 reasons = deterministic(article)
                 # Retain model findings separately from presentation text, so
                 # operational holds can be retried without interpreting messages.
@@ -788,14 +805,10 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                 needs_manual_review = False
                 operational = False
                 sticky = list(previous)
-                if automatic and not published_unchanged:
+                if not published_unchanged:
                     snapshots = source_fingerprints(article)
-                if automatic and snapshots is None:
-                    reasons.append("Cannot capture complete source evidence for revision checking")
-                    operational = True
+                raw_texts = []
                 for _, url in article["sources"]:
-                    if automatic and snapshots is None:
-                        break
                     manual_source = False
                     article_digest = review_article_digest(article)
                     review = reviews.get((url, article_digest))
@@ -803,8 +816,6 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                         text, failure = fetch_page_result(url, strict=True, reviewed_digest=review["digest"])
                         if text is not None and text != review["text"]:
                             text, failure = None, "source extract changed since visual review"
-                        if text is not None and review["notes"].strip():
-                            text += "\n\nHuman-reviewed visual evidence:\n" + review["notes"].strip()
                         if text is not None:
                             reviewed_evidence = True
                     elif any(review_url == url for review_url, _ in reviews):
@@ -825,7 +836,10 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                         if not manual_source:
                             operational = True
                     else:
-                        sources.append({"url": url, "text": text})
+                        raw_texts.append(text)
+                        notes = review["notes"].strip() if review else ""
+                        sources.append({"url": url, "text": text + (
+                            "\n\nHuman-reviewed visual evidence:\n" + notes if notes else "")})
                 if len(sources) == len(article["sources"]):
                     try:
                         active_client = model_client()
@@ -846,10 +860,10 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                         reasons.append(f"Fact check unavailable: {exc}")
                         operational = True
                 fingerprints = None
-                if automatic and not reasons and not sticky:
+                if not reasons and not sticky:
                     final_snapshots = source_fingerprints(article)
-                    if (final_snapshots != snapshots
-                            or [s["text"] for s in sources] != [s[2] for s in snapshots]):
+                    if (snapshots is None or final_snapshots != snapshots
+                            or raw_texts != [s[2] for s in snapshots]):
                         reasons.append("Source evidence changed or became unavailable during checking")
                         operational = True
                     else:
@@ -857,9 +871,13 @@ def check_result(db_path, articles_dir, reviewed_sources=None, *, automatic=Fals
                 sticky = list(dict.fromkeys(sticky))
                 reasons = list(dict.fromkeys(sticky + reasons))
                 status = "held" if reasons else "published"
-                install(db, sid, path, data, with_status(article, status, reasons), status, bool(ever),
-                        sticky, manual_review=needs_manual_review and not operational, fingerprints=fingerprints)
-                counts[status] += 1
+                if status == "published" and published_unchanged:
+                    restore_publication(db, sid, path, data, fingerprints)
+                    counts["unchanged"] += 1
+                else:
+                    install(db, sid, path, data, with_status(article, status, reasons), status, bool(ever),
+                            sticky, manual_review=needs_manual_review and not operational, fingerprints=fingerprints)
+                    counts[status] += 1
                 if operational:
                     counts["failed"] += 1
             except (writer.WriteError, ArticleError, sqlite3.Error, OSError, ValueError, TypeError) as exc:

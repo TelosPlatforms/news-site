@@ -254,6 +254,8 @@ class BuildTests(unittest.TestCase):
             db.close()
         self.assertNotIn("Older event", self.page())
         with mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)), \
+             mock.patch.object(fact_check, "source_fingerprints", side_effect=lambda article: [
+                 (url, "a" * 64, "source") for _, url in article["sources"]]), \
              mock.patch.object(fact_check, "ModelClient"), \
              mock.patch.object(fact_check, "ask_model", return_value=[]):
             self.assertEqual(fact_check.check(self.dbpath, self.root), 0)
