@@ -118,7 +118,7 @@ class FactCheckTests(unittest.TestCase):
         self.server.page_version = "Original"
         self.server.chrome_version = "one"
         self.server.image_version = "/image"
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(self.server.server_close)

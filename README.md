@@ -21,7 +21,7 @@ The pipeline so far:
 ## Requirements
 
 Python 3.11 or newer. There is nothing to install: the project uses only the
-standard library, and the tests run with the built-in `unittest` runner.
+standard library, and the tests use `unittest`.
 
 ## Collect
 
@@ -580,8 +580,17 @@ python3 -m http.server -d public
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v
+python3 tests/run_suite.py
 ```
+
+The runner discovers the same `test*.py` tests as `unittest discover -s tests`
+and runs discovered files in separate processes. It uses at most two file
+workers, limited further by available CPUs, affinity and Linux cgroup CPU
+quota. The coordinator and subprocesses started by tests are additional
+processes. It prints each file's output and the total actually run, and exits
+nonzero on a test or discovery failure, a crashed worker or missing tests.
+The separate `tests/live_group_check.py` is a manual model-quality check, not
+part of unittest discovery.
 
 The collector, grouper and writer tests use local feed fixtures and temporary
 databases and source files; they do not use external services. The grouper
