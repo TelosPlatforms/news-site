@@ -198,12 +198,20 @@ terminates the request and rolls back the run.
 Unassigned items are processed by item ID. For each item published within the
 inclusive 48 hours up to the run's UTC time, the model decides whether it
 reports the **same event** as recent members of existing stories, including
-members assigned earlier in the run. Feed titles and summaries are untrusted
+members assigned earlier in the run. Feed titles, summaries and extracted linked-page text are untrusted
 JSON data, not instructions. Members are ordered by story ID then item ID and
-sent in chunks of at most 16, with titles limited to 1,000 characters and
-summaries to 1,500; the first matching chunk wins. These limits can hide useful
+sent in chunks of at most two, with titles limited to 1,000 characters,
+summaries to 1,500 and page text to 6,000; the first matching chunk wins.
+Grouping fetches each needed URL at most once per run, including failed fetches,
+using the public-address, redirect, size and deadline protections of the page
+fetcher. It uses the text snapshot without the checker’s visual review gate.
+When a needed page is unreadable, grouping warns on stderr and leaves an
+unmatched report unassigned for retry; a complete match can still be assigned.
+Inspect warnings after group and update. If a waiting report ages out, the
+archive policy below applies. A first item without candidates can start a story. These limits can hide useful
 context, and models can still split or merge events. The number of model
-requests can grow quadratically with recent feed volume. Archive size does not
+requests can grow quadratically with recent feed volume, and page fetches and
+larger model inputs increase run time and model cost. Archive size does not
 increase model input or comparisons: older, future-dated and invalid-dated
 unassigned items each receive a separate story without being sent to the model.
 An archive-only or empty run sends one no-feed-data probe. Timestamps are
@@ -237,10 +245,20 @@ model (using a temporary database and no canned answers):
 python3 tests/live_group_check.py
 ```
 
-The check sends the fixture's headlines and short summaries. Read the printed
+The headline check sends the fixture’s headlines and short summaries with a placeholder page; it does not test real linked pages. Read the printed
 stories: the Anthropic, Google, chip-export and Muses reports
 should each form a group, and the two AI-agent stories should remain separate.
-For a full-feed quality check, collect into a fresh database and group it with
+For the captured December 2026 EIM-1 and METR reports and distinct-event
+controls, fetch their real linked pages and compare them with a configured model
+at the fixed feed time (without touching the real database):
+
+```sh
+python3 tests/live_page_group_check.py
+```
+
+Inspect its assignments and readiness, and check stderr for deferred pages. The
+saved excerpts in the fixture support offline tests; they are not evidence of
+model accuracy. For a full-feed quality check, collect into a fresh database and group it with
 the model configured:
 
 ```sh

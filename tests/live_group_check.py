@@ -3,6 +3,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,7 +28,8 @@ def main():
                      now.isoformat(), now.isoformat()),
                 )
         try:
-            grouper.group([], path, now=now)
+            with mock.patch.object(grouper.page_fetch, "fetch_page_result", return_value=({"text": "Headline fixture: no linked article."}, None)):
+                grouper.group([], path, now=now)
         except (ModelError, sqlite3.Error, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

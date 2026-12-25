@@ -152,6 +152,7 @@ class WriterTests(unittest.TestCase):
         (self.root / "sitecustomize.py").write_text(
             f"import sys\nsys.path.insert(0, {str(ROOT)!r})\n"
             "import writer\nwriter.fetch_page = lambda url: None\n"
+            "if 'group' in sys.argv:\n import page_fetch\n page_fetch.fetch_page_result = lambda url, **kw: ({'text': 'Fixture evidence'}, None)\n"
             "import fact_check\n"
             "fact_check.fetch_page_result = lambda url, strict=False, snapshot=False, **kw: "
             "({'text': 'Source evidence.', 'digest': 'a'*64, 'visuals': []}, None) if snapshot else ('Source evidence.', None)\n"
@@ -383,6 +384,8 @@ except Exception:
 import sys, subprocess
 sys.path.insert(0, {str(ROOT)!r})
 import page_fetch
+if "group" in sys.argv:
+    page_fetch.fetch_page_result = lambda url, **kw: ({{"text": "Fixture evidence"}}, None)
 page_fetch.TIMEOUT = 0.7
 run = subprocess.run
 def route_worker(args, *a, **kw):
@@ -1663,7 +1666,8 @@ writer.finalize(db, 1)
         self.addCleanup(self.server.group_gate.set)
         resume, done, outcomes, commits = self.pause_finalization_at_reservation(self.server.group_arrived)
         script = """
-import sys, collector, newsroom
+import sys, collector, newsroom, page_fetch
+page_fetch.fetch_page_result = lambda url, **kw: ({"text": "Fixture evidence"}, None)
 open_db = collector.open_db
 class ObservedConnection:
     def __init__(self, db):
