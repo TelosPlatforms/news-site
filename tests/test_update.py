@@ -167,7 +167,7 @@ class UpdateCLI(unittest.TestCase):
     def test_end_to_end_and_settled_update(self):
         first = self.cli("update")
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual(first.stdout.strip(), "update: 5 new items; 4 new stories; 4 articles written; 0 held; 4 published")
+        self.assertEqual(first.stdout.strip(), "update: 5 new items; 4 new stories; 4 articles written; 0 newly held; 0 outstanding holds; 4 published")
         self.assertEqual(self.server.requests.count("write"), 4)
         order = {"group": 0, "write": 1, "check": 2}
         self.assertEqual(self.server.requests, sorted(self.server.requests, key=order.get))
@@ -188,7 +188,7 @@ class UpdateCLI(unittest.TestCase):
         self.server.requests.clear()
         second = self.cli("update")
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(second.stdout.strip(), "update: 0 new items; 0 new stories; 0 articles written; 0 held; 0 published")
+        self.assertEqual(second.stdout.strip(), "update: 0 new items; 0 new stories; 0 articles written; 0 newly held; 0 outstanding holds; 0 published")
         self.assertEqual(self.server.requests, ["group"])
         self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
 
@@ -199,7 +199,7 @@ class UpdateCLI(unittest.TestCase):
         self.server.requests.clear()
         result = self.cli("update")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("0 new items; 0 new stories; 0 articles written; 4 held; 0 published", result.stdout)
+        self.assertIn("0 new items; 0 new stories; 0 articles written; 4 newly held; 4 outstanding holds; 0 published", result.stdout)
         self.assertIn("check", self.server.requests)
         self.assertNotIn("<item>", (self.root / "public/feed.xml").read_text())
         self.assertEqual(list((self.root / "public/articles").glob("*.html")), [])
@@ -213,7 +213,7 @@ class UpdateCLI(unittest.TestCase):
         self.server.requests.clear()
         result = self.cli("update")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("0 articles written; 0 held; 0 published", result.stdout)
+        self.assertIn("0 articles written; 0 newly held; 0 outstanding holds; 0 published", result.stdout)
         self.assertEqual(self.server.requests.count("check"), 12)
         self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths})
         self.server.requests.clear()
@@ -227,7 +227,7 @@ class UpdateCLI(unittest.TestCase):
         env = {**self.env, "TEST_VISUAL_HOLD": "1"}
         first = self.cli("update", env=env)
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("3 held; 0 published", first.stdout)
+        self.assertIn("3 newly held; 3 outstanding holds; 0 published", first.stdout)
         with sqlite3.connect(self.root / "data/news.db") as db:
             path = Path(db.execute("SELECT path FROM article_mapping WHERE story_id=1").fetchone()[0])
         source = fact_check.parse(path.read_bytes())["sources"][0][1]
@@ -246,7 +246,7 @@ class UpdateCLI(unittest.TestCase):
                                 str(payload["messages"][1]["content"]) for payload in self.server.payloads))
             result = self.cli("update", env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("0 held; 0 published", result.stdout)
+            self.assertIn("0 newly held; 2 outstanding holds; 0 published", result.stdout)
             self.assertTrue((self.root / "public/articles" / (path.stem + ".html")).exists())
             with sqlite3.connect(self.root / "data/news.db") as db:
                 digest, fingerprints = db.execute(
@@ -258,14 +258,14 @@ class UpdateCLI(unittest.TestCase):
         (self.root / "source.txt").write_text("Changed source evidence.")
         result = self.cli("update", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1 held; 0 published", result.stdout)
+        self.assertIn("1 newly held; 3 outstanding holds; 0 published", result.stdout)
         self.assertFalse((self.root / "public/articles" / (path.stem + ".html")).exists())
         (self.root / "source.txt").unlink()
         approve()
         (self.root / "source.txt").write_text("UNAVAILABLE")
         result = self.cli("update", env=env)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("1 held; 0 published", result.stdout)
+        self.assertIn("1 newly held; 3 outstanding holds; 0 published", result.stdout)
         self.assertIn("error: check", result.stderr)
         self.assertFalse((self.root / "public/articles" / (path.stem + ".html")).exists())
 
@@ -274,13 +274,13 @@ class UpdateCLI(unittest.TestCase):
         (self.root / "source.txt").write_text("UNAVAILABLE")
         result = self.cli("update")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("4 held; 0 published", result.stdout)
+        self.assertIn("4 newly held; 4 outstanding holds; 0 published", result.stdout)
         self.assertIn("error: check", result.stderr)
         self.assertNotIn("<item>", (self.root / "public/feed.xml").read_text())
         (self.root / "source.txt").write_text("The team announced a new result.")
         result = self.cli("update")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("0 held; 4 published", result.stdout)
+        self.assertIn("0 newly held; 0 outstanding holds; 4 published", result.stdout)
 
     def test_cap_and_rotation(self):
         env = {**self.env, "NEWS_MAX_ARTICLES_PER_RUN": "2"}
@@ -297,15 +297,87 @@ class UpdateCLI(unittest.TestCase):
         env = {**self.env, "TEST_VISUAL_HOLD": "1"}
         first = self.cli("update", env=env)
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("4 articles written; 4 held; 0 published", first.stdout)
+        self.assertIn("4 articles written; 4 newly held; 4 outstanding holds; 0 published", first.stdout)
         self.assertNotIn("error: check", first.stderr)
         self.assertNotIn("<item>", (self.root / "public/feed.xml").read_text())
         second = self.cli("update", env=env)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertIn("0 articles written; 0 held; 0 published", second.stdout)
+        self.assertIn("0 articles written; 0 newly held; 4 outstanding holds; 0 published", second.stdout)
         held = self.cli("held", env=env)
         self.assertIn("manual review", held.stdout)
         self.assertEqual(held.stdout.count("manual review"), 5)
+
+    def test_holds_remain_visible_through_rewrite_retry_and_deletion(self):
+        env = {**self.env, "TEST_VISUAL_HOLD": "1", "NEWS_MAX_ARTICLES_PER_RUN": "1"}
+        first = self.cli("update", env=env)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("1 newly held; 1 outstanding holds", first.stdout)
+        # Remove the other queued stories while retaining collected feed items.
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            db.execute("UPDATE items SET story_id=(SELECT story_id FROM article_mapping LIMIT 1)")
+            db.execute("DELETE FROM stories WHERE has_article=0")
+            path = Path(db.execute("SELECT path FROM article_mapping").fetchone()[0])
+        second = self.cli("update", env=env)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("0 newly held; 1 outstanding holds", second.stdout)
+        self.assertIn(str(path), self.cli("held", env=env).stdout)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            db.execute("UPDATE stories SET needs_update=1 WHERE has_article=1")
+        rewritten = self.cli("update", env=env)
+        self.assertEqual(rewritten.returncode, 0, rewritten.stderr)
+        self.assertIn("0 newly held; 1 outstanding holds", rewritten.stdout)
+        path.unlink()
+        deleted = self.cli("update", env=env)
+        self.assertIn("0 newly held; 0 outstanding holds", deleted.stdout)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM article_mapping").fetchone()[0], 1)
+        self.assertNotIn(str(path), self.cli("held", env=env).stdout)
+
+    def test_loop_reports_three_unchanged_visual_holds(self):
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        (self.root / "sources.json").write_text(json.dumps([
+            {"name": "RSS", "url": url + "/rss", "trusted": True}]))
+        env = {**self.env, "TEST_VISUAL_HOLD": "1"}
+        first = self.cli("update", env=env)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("3 newly held; 3 outstanding holds", first.stdout)
+        loop = subprocess.Popen([sys.executable, str(self.root / "newsroom.py"), "run", "--every", "1s"],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(4):
+                self.assertIn("0 newly held; 3 outstanding holds", loop.stdout.readline())
+        finally:
+            loop.send_signal(signal.SIGTERM)
+            loop.communicate(timeout=30)
+        held = self.cli("held", env=env)
+        self.assertEqual(sum(line.startswith(str(self.root)) for line in held.stdout.splitlines()), 3)
+
+    def test_retryable_hold_is_not_new_again(self):
+        self.assertEqual(self.cli("update").returncode, 0)
+        (self.root / "source.txt").write_text("UNAVAILABLE")
+        first = self.cli("update")
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("4 newly held; 4 outstanding holds", first.stdout)
+        second = self.cli("update")
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("0 newly held; 4 outstanding holds", second.stdout)
+        held = self.cli("held")
+        self.assertEqual(sum(line.startswith(str(self.root)) for line in held.stdout.splitlines()), 4)
+
+    def test_malformed_file_makes_snapshot_unavailable_without_cleanup(self):
+        env = {**self.env, "TEST_VISUAL_HOLD": "1"}
+        self.assertEqual(self.cli("update", env=env).returncode, 0)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            path = Path(db.execute("SELECT path FROM article_mapping LIMIT 1").fetchone()[0])
+        path.write_text("invalid article")
+        result = self.cli("update", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not available newly held; not available outstanding holds", result.stdout)
+        self.assertIn("error: initial held snapshot", result.stderr)
+        self.assertIn("error: final held snapshot", result.stderr)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM article_mapping").fetchone()[0], 4)
+        self.assertTrue((self.root / "public/index.html").exists())
 
     def test_cap_applies_to_queued_rewrites(self):
         first = self.cli("update")
@@ -319,7 +391,7 @@ class UpdateCLI(unittest.TestCase):
         env = {**self.env, "NEWS_MAX_ARTICLES_PER_RUN": "2"}
         result = self.cli("update", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("2 articles written; 0 held; 2 published", result.stdout)
+        self.assertIn("2 articles written; 0 newly held; 0 outstanding holds; 2 published", result.stdout)
         self.assertEqual(self.server.requests.count("write"), 2)
         changed = {sid for sid, path in paths.items() if path.read_bytes() != before[sid]}
         self.assertEqual(changed, {1, 2})
@@ -331,7 +403,7 @@ class UpdateCLI(unittest.TestCase):
         self.server.requests.clear()
         result = self.cli("update", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("2 articles written; 0 held; 2 published", result.stdout)
+        self.assertIn("2 articles written; 0 newly held; 0 outstanding holds; 2 published", result.stdout)
         self.assertEqual(self.server.requests.count("write"), 2)
         self.assertTrue(all(path.read_bytes() != before[sid] for sid, path in paths.items()))
 
@@ -373,12 +445,12 @@ class UpdateCLI(unittest.TestCase):
         page = self.root / "public/articles" / (path.stem + ".html")
         result = self.cli("update", env={**self.env, "TEST_DENY_WRITER_QUERY": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not run articles written; 0 held; 0 published", result.stdout)
+        self.assertIn("not run articles written; 0 newly held; 0 outstanding holds; 0 published", result.stdout)
         self.assertIn("error: write", result.stderr)
         self.assertTrue(page.exists())
         result = self.cli("update", env={**self.env, "TEST_DENY_CHECKER_QUERY": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("1 articles written; not run held; not run published", result.stdout)
+        self.assertIn("1 articles written; 0 newly held; 0 outstanding holds; not run published", result.stdout)
         self.assertIn("error: check", result.stderr)
         self.assertFalse(page.exists())
         self.assertNotIn(page.name, (self.root / "public/feed.xml").read_text())
@@ -393,7 +465,7 @@ class UpdateCLI(unittest.TestCase):
         self.server.requests.clear()
         result = self.cli("update", env={**self.env, "TEST_FAIL_FINALIZE": "1"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("1 articles written; 0 held; 1 published", result.stdout)
+        self.assertIn("1 articles written; 0 newly held; 0 outstanding holds; 1 published", result.stdout)
         self.assertIn("error: write", result.stderr)
         self.assertIn("error: check", result.stderr)
         self.assertEqual(self.server.requests.count("write"), 2)
@@ -416,7 +488,7 @@ class UpdateCLI(unittest.TestCase):
         self.server.fail_checks = 1
         result = self.cli("update")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("2 articles written; 1 held; 1 published", result.stdout)
+        self.assertIn("2 articles written; 1 newly held; 1 outstanding holds; 1 published", result.stdout)
         self.assertIn("error: check", result.stderr)
         held = fact_check.parse(paths[1].read_bytes())
         self.assertEqual(held["status"], "held")
@@ -518,6 +590,7 @@ class UpdateUnit(unittest.TestCase):
                  mock.patch.object(grouper, "group", stage("group", grouper.GroupResult(0, 0, 0))), \
                  mock.patch.object(writer, "write_result", stage("write", writer.WriteResult())), \
                  mock.patch.object(fact_check, "check_result", stage("check", fact_check.CheckResult())), \
+                 mock.patch.object(fact_check, "held_ids", return_value=set()), \
                  mock.patch.object(build, "build", stage("build", 0)), \
                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
                 self.assertEqual(newsroom.update(), 1)
@@ -530,6 +603,24 @@ class UpdateUnit(unittest.TestCase):
                 if broken == "build":
                     self.assertIn("do not deploy", err.getvalue())
                 self.assertEqual(len(out.getvalue().splitlines()), 1)
+
+    def test_snapshot_failures_keep_other_stages_running(self):
+        env = {"NEWS_MODEL_URL": "http://localhost/v1", "NEWS_MODEL_API_KEY": "key", "NEWS_MODEL": "fake"}
+        for snapshots, expected in [([OSError(), {1, 2}], "not available newly held; 2 outstanding holds"),
+                                    ([{1}, OSError()], "not available newly held; not available outstanding holds")]:
+            with self.subTest(expected=expected), mock.patch.dict(os.environ, env), \
+                 mock.patch.object(collector, "load_sources", return_value=[]), \
+                 mock.patch.object(collector, "collect", return_value=collector.CollectResult()), \
+                 mock.patch.object(grouper, "group", return_value=grouper.GroupResult(0, 0, 0)), \
+                 mock.patch.object(writer, "write_result", return_value=writer.WriteResult()), \
+                 mock.patch.object(fact_check, "check_result", return_value=fact_check.CheckResult()), \
+                 mock.patch.object(fact_check, "held_ids", side_effect=snapshots), \
+                 mock.patch.object(build, "build") as built, \
+                 redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                self.assertEqual(newsroom.update(), 1)
+                self.assertIn(expected, out.getvalue())
+                self.assertIn("held snapshot", err.getvalue())
+                built.assert_called_once()
 
     def test_loop_waits_after_update_and_retries(self):
         events = []

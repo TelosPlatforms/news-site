@@ -919,6 +919,58 @@ def check(db_path, articles_dir, reviewed_sources=None):
     return int(bool(check_result(db_path, articles_dir, reviewed_sources).failed))
 
 
+def enumerate_held(db, *, cleanup=False, report=None):
+    """Return held articles and whether every mapped article was readable.
+
+    Missing never-published holds are excluded as in `held`; only that command
+    requests their cleanup. Other missing or malformed files make the result
+    incomplete, so callers must not use it as a total.
+    """
+    found = {}
+    failed = False
+    rows = db.execute("SELECT m.story_id, m.path, c.verdict, c.ever_published "
+                      "FROM article_mapping m LEFT JOIN article_checks c ON c.story_id=m.story_id "
+                      "ORDER BY m.story_id").fetchall()
+    for sid, path_str, verdict, ever in rows:
+        try:
+            data = writer.read_target(Path(path_str))
+            if data is None:
+                if verdict == "held" and not ever and not db.execute(
+                        "SELECT 1 FROM pending_writes WHERE story_id=?", (sid,)).fetchone():
+                    if cleanup:
+                        db.execute("DELETE FROM article_check_findings WHERE story_id=?", (sid,))
+                        db.execute("DELETE FROM article_manual_review WHERE story_id=?", (sid,))
+                        db.execute("DELETE FROM article_source_fingerprints WHERE story_id=?", (sid,))
+                        db.execute("DELETE FROM article_checks WHERE story_id=?", (sid,))
+                        db.execute("DELETE FROM article_mapping WHERE story_id=?", (sid,))
+                        db.execute("UPDATE stories SET has_article=0, ready_to_write=0, needs_update=0 WHERE id=?", (sid,))
+                    continue
+                raise writer.WriteError("mapped article missing; restore it")
+            article = parse(data)
+            if article.get("status") == "held":
+                found[sid] = (path_str, article["reasons"])
+                if report:
+                    report(sid, path_str, article["reasons"], None)
+        except (writer.WriteError, ArticleError, OSError) as exc:
+            failed = True
+            if report:
+                report(sid, path_str, None, exc)
+    return found, failed
+
+
+def held_ids(db_path):
+    """Read a complete snapshot without printing or cleaning mappings."""
+    db = writer.open_database(db_path)
+    try:
+        db.execute("BEGIN")
+        found, failed = enumerate_held(db)
+        if failed:
+            raise writer.WriteError("one or more mapped articles could not be read")
+        return set(found)
+    finally:
+        db.close()
+
+
 def held(db_path, articles_dir):
     del articles_dir
     try:
@@ -926,39 +978,22 @@ def held(db_path, articles_dir):
     except writer.WriteError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    failed = 0
+    failed = False
+    def report(sid, path, reasons, exc):
+        if exc is not None:
+            print(f"error: story {sid}: {exc}", file=sys.stderr)
+        else:
+            print(path)
+            for reason in reasons:
+                print("  - " + reason.replace("\n", " "))
     try:
         db.execute("BEGIN IMMEDIATE")
-        rows = db.execute("SELECT m.story_id, m.path, c.verdict, c.ever_published "
-                          "FROM article_mapping m LEFT JOIN article_checks c ON c.story_id=m.story_id "
-                          "ORDER BY m.story_id").fetchall()
-        for sid, path_str, verdict, ever in rows:
-            try:
-                data = writer.read_target(Path(path_str))
-                if data is None:
-                    if verdict == "held" and not ever and not db.execute(
-                            "SELECT 1 FROM pending_writes WHERE story_id=?", (sid,)).fetchone():
-                        db.execute("DELETE FROM article_check_findings WHERE story_id=?", (sid,))
-                        db.execute("DELETE FROM article_manual_review WHERE story_id=?", (sid,))
-                        db.execute("DELETE FROM article_source_fingerprints WHERE story_id=?", (sid,))
-                        db.execute("DELETE FROM article_checks WHERE story_id=?", (sid,))
-                        db.execute("DELETE FROM article_mapping WHERE story_id=?", (sid,))
-                        db.execute("UPDATE stories SET has_article=0, ready_to_write=0, needs_update=0 WHERE id=?", (sid,))
-                        continue
-                    raise writer.WriteError("mapped article missing; restore it")
-                article = parse(data)
-                if article.get("status") == "held":
-                    print(path_str)
-                    for reason in article["reasons"]:
-                        print("  - " + reason.replace("\n", " "))
-            except (writer.WriteError, ArticleError, OSError) as exc:
-                print(f"error: story {sid}: {exc}", file=sys.stderr)
-                failed += 1
+        _, failed = enumerate_held(db, cleanup=True, report=report)
         db.commit()
     except sqlite3.Error:
         db.rollback()
         print("error: database error", file=sys.stderr)
-        failed += 1
+        failed = True
     finally:
         db.close()
     return int(bool(failed))
