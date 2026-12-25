@@ -60,8 +60,9 @@ model settings. Invalid settings or an unavailable configured model are errors.
 Hosted runs use `/tmp/newsroom` as the fixed checkout path because the database
 stores absolute article and pending-write paths. Existing state from another
 path must be explicitly migrated before hosting. The database, articles and
-writer recovery files are committed together; unresolved recovery state is
-saved but blocks deployment until resolved. A failed or interrupted build, or a
+article recovery files are committed together; unresolved recovery state,
+including an interrupted checker installation, is saved but blocks deployment
+until resolved. A failed or interrupted build, or a
 failed push, cannot deploy. A successful build after a checker operational
 error can still deploy its checked-only site, removing held articles; the run
 then reports failure. Each deployment uses a fresh build, including the Pages

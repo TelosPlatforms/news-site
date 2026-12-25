@@ -148,6 +148,17 @@ class UpdateCLI(unittest.TestCase):
             "    setattr(module, name, stage)\n"
             "if os.getenv('TEST_DENY_WRITER_QUERY'): inject_query_failure(writer, 'write_result', 'pending_writes')\n"
             "if os.getenv('TEST_DENY_CHECKER_QUERY'): inject_query_failure(fact_check, 'check_result', 'article_mapping')\n"
+            "if os.getenv('TEST_INTERRUPT_CHECK_INSTALL'):\n"
+            "    original_install = fact_check.install\n"
+            "    def interrupt_install(*args, **kwargs):\n"
+            "        original_preserve = writer.preserve_original\n"
+            "        def interrupt(*args, **kwargs):\n"
+            "            original_preserve(*args, **kwargs)\n"
+            "            raise OSError('injected checker interruption')\n"
+            "        writer.preserve_original = interrupt\n"
+            "        try: return original_install(*args, **kwargs)\n"
+            "        finally: writer.preserve_original = original_preserve\n"
+            "    fact_check.install = interrupt_install\n"
             "if os.getenv('TEST_FAIL_FINALIZE'):\n"
             "    original_finalize = writer.finalize\n"
             "    def finalize(db, sid):\n"
@@ -399,9 +410,9 @@ class UpdateCLI(unittest.TestCase):
             git("clone", remote, checkout)
             marker.unlink(missing_ok=True)
             output.write_text("")
-        def update():
+        def update(extra_env=None):
             return subprocess.run([sys.executable, "newsroom.py", "update"], cwd=checkout,
-                                  env=env, capture_output=True, text=True, timeout=60)
+                                  env={**env, **(extra_env or {})}, capture_output=True, text=True, timeout=60)
         def save_state():
             output.write_text("")
             return subprocess.run(["bash", "-eo", "pipefail", "-c", save], cwd=checkout,
@@ -418,6 +429,33 @@ class UpdateCLI(unittest.TestCase):
                                   env={**env, "BUILT_SHA": values["sha"]},
                                   capture_output=True).returncode == 0
         return checkout, remote, git, fresh, update, save_state, deployable, marker, output
+
+    def test_hosted_interrupted_checker_install_saves_evidence_without_deploying(self):
+        checkout, remote, git, fresh, update, save, deployable, marker, output = self.hosted_fixture()
+        fresh()
+        self.assertEqual(update().returncode, 0)
+        self.assertEqual(save().returncode, 0)
+        fresh()
+        old_backups = set((checkout / "articles").glob("*.tmp.backup/displaced"))
+        (self.root / "source.txt").write_text("UNAVAILABLE")
+        interrupted = update({"TEST_INTERRUPT_CHECK_INSTALL": "1"})
+        self.assertNotEqual(interrupted.returncode, 0)
+        self.assertIn("error: check", interrupted.stderr)
+        self.assertTrue(marker.exists())
+        with sqlite3.connect(checkout / "data/news.db") as db:
+            self.assertGreater(db.execute("SELECT count(*) FROM article_checks WHERE verdict='checking'").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_writes").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM write_reservations").fetchone()[0], 0)
+        backups = {p.relative_to(checkout): p.read_bytes() for p in
+                   set((checkout / "articles").glob("*.tmp.backup/displaced")) - old_backups}
+        self.assertTrue(backups)
+        self.assertNotEqual(save().returncode, 0)
+        self.assertFalse(deployable())
+        fresh()
+        for path, content in backups.items():
+            self.assertEqual((checkout / path).read_bytes(), content)
+        with sqlite3.connect(checkout / "data/news.db") as db:
+            self.assertGreater(db.execute("SELECT count(*) FROM article_checks WHERE verdict='checking'").fetchone()[0], 0)
 
     def test_hosted_fresh_checkouts_preserve_state_and_deploy_hold(self):
         checkout, remote, git, fresh, update, save, deployable, marker, output = self.hosted_fixture()
