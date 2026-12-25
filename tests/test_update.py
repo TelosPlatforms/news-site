@@ -118,7 +118,8 @@ class UpdateCLI(unittest.TestCase):
         self.custom = self.root / "custom"
         self.custom.mkdir()
         (self.custom / "sitecustomize.py").write_text(
-            "import os, sqlite3, hashlib, writer, fact_check\n"
+            "import os, sqlite3, hashlib, writer, fact_check, page_fetch\n"
+            "page_fetch.fetch_page_result = lambda url, **kw: ({'text': 'Fixture source text.'}, None)\n"
             "writer.fetch_page = lambda url: 'The team announced a new result.'\n"
              "def source(url, **kw):\n"
              "    text = open(os.environ['TEST_SOURCE']).read() if os.path.exists(os.environ['TEST_SOURCE']) else 'The team announced a new result.'\n"

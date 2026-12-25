@@ -284,7 +284,8 @@ class BuildTests(unittest.TestCase):
             db.execute("INSERT INTO items(link,title,source,published,collected_at,story_id) VALUES (?,?,?,?,?,?)",
                        (later, "Later report", "Another source", "2026-03-02T00:00:00Z",
                         "2026-03-02T00:00:00Z", None))
-        with mock.patch.object(grouper, "ModelClient"), mock.patch.object(grouper, "_decision", return_value=1):
+        with mock.patch.object(grouper, "ModelClient"), mock.patch.object(grouper, "_decision", return_value=1), \
+             mock.patch.object(grouper.page_fetch, "fetch_page_result", return_value=({"text": "source"}, None)):
             grouper.group([], self.dbpath, now=datetime(2026, 3, 2, 1, tzinfo=timezone.utc))
         page = self.page()
         self.assertLess(page.index("Newer event"), page.index("Older event"))
