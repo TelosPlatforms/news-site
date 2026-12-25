@@ -21,6 +21,7 @@ DEFAULT_ARTICLES = ROOT / "articles"
 DEFAULT_OUT = ROOT / "public" / "index.html"
 DEFAULT_SITE = "http://localhost:8000/"
 MANIFEST = ".news-site-manifest.json"
+STYLESHEET = ROOT / "styles.css"
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]*(.*))?\Z")
 
@@ -385,32 +386,29 @@ def load_article(path, data=None):
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def shell(title, content):
+def shell(title, content, stylesheet):
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <style>
-body {{ font-family: system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; overflow-wrap: anywhere; }}
-article {{ border-bottom: 1px solid #ddd; padding: 1rem 0; }}
-.meta {{ color: #555; }}
-blockquote {{ border-left: .2rem solid #aaa; margin-left: 0; padding-left: 1rem; }}
+{stylesheet}
 </style></head><body><main>{content}</main></body></html>
 """
 
 
-def article_page(article, index_name):
+def article_page(article, index_name, stylesheet):
     esc = html.escape
     updated = (f' · Draft updated <time datetime="{esc(article["updated"], quote=True)}">'
                f'{esc(article["updated"])}</time>') if article["updated"] else ""
     sources = "".join(f'<li><a href="{esc(link, quote=True)}">{esc(name)}</a></li>'
                       for name, link in article["sources"])
-    content = (f'<article><h1>{esc(article["title"])}</h1><p class="meta">'
+    content = (f'<header class="masthead"><nav aria-label="Site"><a href="../{quote(index_name, safe="")}">News</a></nav></header>'
+               f'<article class="story"><h1>{esc(article["title"])}</h1><p class="meta">'
                f'{source_date(article)}'
                f'{updated}</p>{markdown(article["body"])}'
-               f'<section><h2>Sources</h2><ul>{sources}</ul></section></article>'
-               f'<nav><a href="../{quote(index_name, safe="")}">News</a></nav>')
-    return shell(article["title"], content)
+               f'<section class="sources"><h2>Sources</h2><ul>{sources}</ul></section></article>')
+    return shell(article["title"], content, stylesheet)
 
 
 def source_date(article):
@@ -421,20 +419,17 @@ def source_date(article):
             f'{published:%Y-%m-%d %H:%M} UTC</time>')
 
 
-def index_page(articles):
+def index_page(articles, stylesheet):
     entries = []
-    headlines = []
     for a in articles:
-        headlines.append(f'<li><a href="#story-{a["slug"]}">{html.escape(a["title"])}</a></li>')
-        entries.append(f'<article id="story-{a["slug"]}"><h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
+        entries.append(f'<article id="story-{a["slug"]}" class="story"><h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
                        f'<p class="meta">{source_date(a)}</p>'
-                       f'{markdown(a["body"])}<section><h3>Sources</h3><ul>'
+                       f'{markdown(a["body"])}<section class="sources"><h3>Sources</h3><ul>'
                        + "".join(f'<li><a href="{html.escape(link, quote=True)}">{html.escape(name)}</a></li>'
                                  for name, link in a["sources"])
                        + '</ul></section></article>')
-    contents = ('<nav aria-label="Headlines"><h2>Headlines</h2><ol>' +
-                "".join(headlines) + '</ol></nav>\n' + "\n".join(entries)) if entries else "<p>No checked articles yet.</p>"
-    return shell("News", "<h1>News</h1>" + contents)
+    contents = "\n".join(entries) if entries else '<p class="empty">No checked articles yet.</p>'
+    return shell("News", '<header class="masthead"><h1>News</h1></header>' + contents, stylesheet)
 
 
 def feed(articles, base):
@@ -537,6 +532,10 @@ def build(db_path, out_path, base=DEFAULT_SITE):
 
 def build_locked(db, out_path, base=DEFAULT_SITE):
     base = site_url(base)
+    try:
+        stylesheet = STYLESHEET.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise BuildError(f"{STYLESHEET}: cannot read stylesheet: {exc}") from exc
     articles = load_checked(db)
     root = Path(out_path).parent
     out = Path(out_path)
@@ -557,8 +556,8 @@ def build_locked(db, out_path, base=DEFAULT_SITE):
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise BuildError(f"{path}: unsafe output path")
     # Render everything, then stage all files before changing live output.
-    rendered = {a["slug"] + ".html": article_page(a, out.name) for a in articles}
-    index = index_page(articles)
+    rendered = {a["slug"] + ".html": article_page(a, out.name, stylesheet) for a in articles}
+    index = index_page(articles, stylesheet)
     rss = feed(articles, base)
     root.mkdir(parents=True, exist_ok=True)
     resolved_root = root.resolve()

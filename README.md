@@ -529,9 +529,9 @@ This reads mapped Markdown plus the SQLite check records, and writes
 `public/index.html`, `public/articles/<filename-stem>.html`, and
 `public/feed.xml`, creating `public/` if needed. Only `status: published`
 articles with a matching successful digest and no pending write are rendered.
-Malformed or changed files are skipped. A headline list links to each complete
-article lower on the front page, so readers can scan the news first. Complete
-articles and source lists are rendered with escaped text and validated links, one per mapped story,
+Malformed or changed files are skipped. The front page is a single stream of
+complete articles, each headed by a link to its individual page. Articles and
+source lists are rendered with escaped text and validated links, one per mapped story,
 newest valid source publication time first (story ID breaks ties). If none are
 eligible, the page shows an empty state. The index includes every eligible
 article; the feed includes the newest 30, and every eligible article has its
@@ -544,6 +544,11 @@ it is not necessarily the event date or this site's publication date. The RSS
 `pubDate` uses the same source timestamp. When no checked source has a usable
 publication time, both pages say it is unavailable and the feed omits `pubDate`.
 An article's optional updated timestamp is labeled “Draft updated.”
+
+`styles.css` is the shared source for the page design described in `DESIGN.md`.
+The builder reads it before replacing output and embeds it in each HTML page, so
+pages work when opened directly from disk as well as when hosted under a project
+path. A missing or unreadable stylesheet fails the build without replacing output.
 
 `--db` and `--out` override the default paths; `--site-url` sets the public
 base URL used in RSS links (the default is `http://localhost:8000/`). Set it
@@ -600,6 +605,7 @@ tests cover checked digests, escaping and ordering. No model key is needed.
 - `articles/` — generated Markdown articles.
 - `sources.json` — the list of AI news feeds to collect.
 - `build.py` — build script (load, validate, sort, render).
+- `styles.css` and `DESIGN.md` — shared page styles and design decisions.
 - `data/` — `stories.json` (unused example) and `news.db` (SQLite, generated).
 - `public/` — generated index, article pages, RSS feed and build manifest.
 - `tests/` — `unittest` tests for the collector, grouper, writer, checker and build, with
