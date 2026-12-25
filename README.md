@@ -416,25 +416,32 @@ A conservative visual gate scans the visible page, not just an `article` or
 `main` element, because an unrelated article can coexist with the actual story.
 For up to four eligible JPEG, PNG or WebP images it fetches the image bytes,
 using the same public-address, redirect and eight-second deadline protections
-as page fetches, with a 2 MiB limit per image. A separate request sends those
+as page fetches, with a 2 MiB limit per image. Each image fetch has up to three
+attempts; unavailable images remain held. After inspection, the gate fetches
+each inspected image again and holds if its bytes changed or are unavailable. A separate request sends those
 images and the draft and source text to the configured model for visual
 inspection. The model must describe each image and classify it as decorative,
 material or uncertain. It is instructed to hold charts, screenshots, diagrams,
 documents, material text and any uncertain image; an incidental label already
-supported by the text can be decorative. The configured model and endpoint
+supported by the text can be decorative. An ordinary product photograph can
+be decorative only if it supplies no material evidence beyond the text; a
+meaningful screen, text or number, or an uncertain image still requires review. The configured model and endpoint
 must support image inputs. Animated images are held because a model may see
 only the first frame. Missing, invalid or unavailable image inspection
 holds the article, as do unknown SVGs, tables, video, embeds, `<picture>`
 sources, unsupported images, or more than four images.
 
-The gate recognizes some exact, previously inspected TechCrunch and Ars
-Technica inline UI glyphs, plus Ars's identifiable loading spinner. Ars section
+The gate recognizes some exact, previously inspected TechCrunch, Ars
+Technica and www.theverge.com inline UI glyphs (including Verge logos,
+notification, navigation and follow controls), plus Ars's identifiable loading spinner. Ars section
 badges are recognized by the `upper-deck` and `upper-deck__icon` context rather
 than a list of glyph designs; SVGs labelled as charts or other data graphics
-are not exempt. Other changed or unknown glyphs still require review. For those two publishers only, known
-CDN resizing URL patterns are treated as variants of the inspected image; other
-`srcset` alternatives are held. The image responses and their alternatives can
-change independently of the page, and the model can misclassify a chart as
+are not exempt. Other changed or unknown glyphs still require review. For these publishers, known CDN resizing URL patterns are treated as variants
+of the inspected image; other `srcset` alternatives are held. Verge families
+require HTTPS platform.theverge.com URLs with the verified quality, strip, crop
+and width parameters; each distinct crop and image counts toward the four-image
+limit, and the largest available width is inspected. Matching URL parameters do not prove that alternative widths contain identical
+bytes, and image responses can change after verification independently of the page, and the model can misclassify a chart as
 decorative. A caption or alt text is not a reliable transcription. Even the
 remaining conservative gate can hold harmless photos or icons, or miss visual
 information in unlabelled glyphs inside recognized controls, content loaded by

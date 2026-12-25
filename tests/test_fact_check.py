@@ -1459,3 +1459,23 @@ subprocess.run = route
 
 if __name__ == "__main__":
     unittest.main()
+
+class VisualRetryTests(unittest.TestCase):
+    def test_retry_verification_and_material_verdict(self):
+        snapshot = {'visuals': [[['start', 'img', [['src', 'https://example.com/a.jpg']]]]],
+                    'text': 'source', 'digest': 'a' * 64}
+        url = 'https://example.com/story'
+        image = 'data:image/png;base64,YQ=='
+        for results, verdict, expected, count in [
+                ([None, image, image], True, ('source', None), 3),
+                ([None, None, None], True, (None, 'visual material unavailable for inspection'), 3),
+                ([image, 'data:image/png;base64,Yg=='], True, (None, 'visual material changed during inspection'), 2),
+                ([image], False, (None, 'page contains visual or embedded material that requires manual review'), 1),
+                ([image, None, None, None], True, (None, 'visual material unavailable for verification'), 4)]:
+            with self.subTest(results=results), \
+                 mock.patch.object(fact_check, 'fetch_page_result', side_effect=[(snapshot, None), ('source', None)]), \
+                 mock.patch.object(fact_check, 'fetch_raster_result', side_effect=results) as fetch, \
+                 mock.patch.object(fact_check, 'ask_visual_model', return_value=verdict) as model:
+                self.assertEqual(fact_check.inspect_decorative_source(object(), url, {}), expected)
+                self.assertEqual(fetch.call_count, count)
+                self.assertLessEqual(model.call_count, 1)

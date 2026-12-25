@@ -457,3 +457,57 @@ class PageFetchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class VergeVisualTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.records = json.loads((Path(__file__).parent / 'fixtures/verge_visuals.json').read_text())
+        self.url = 'https://www.theverge.com/article'
+
+    def test_observed_records_and_changes(self):
+        import copy
+        images = page_fetch.decorative_images(self.records, self.url)
+        self.assertEqual(len(images), 3)
+        for record in self.records:
+            if record[0][1] == 'svg':
+                self.assertEqual(page_fetch.decorative_images([record], self.url), [])
+                changed = copy.deepcopy(record)
+                changed.append(['text', 'x'])
+                self.assertIsNone(page_fetch.decorative_images([changed], self.url))
+        self.assertIsNone(page_fetch.decorative_images(self.records + [[['start', 'table', []]]], self.url))
+        self.assertIsNone(page_fetch.decorative_images(self.records + [[['start', 'source', []]]], self.url))
+        self.assertIsNone(page_fetch.decorative_images(self.records, 'https://other.example/article'))
+
+    def test_rejects_unverified_url_and_srcset(self):
+        import copy
+        record = next(r for r in self.records if r[0][1] == 'img')
+        attrs = dict(record[0][2])
+        original = attrs['src']
+        for value in [original.replace('https:', 'http:'), original.replace('platform.theverge.com', 'evil.example'),
+                      original.replace('platform.theverge.com', 'user@platform.theverge.com'),
+                      original.replace('platform.theverge.com', 'platform.theverge.com:443'),
+                      original + '#x', original + '#', original + '&w=200', original + '&extra=1',
+                      original.replace('quality=90', 'quality=80'), original.replace('w=2400', 'w=0')]:
+            changed = copy.deepcopy(record)
+            changed[0][2] = sorted({**attrs, 'src': value}.items())
+            self.assertIsNone(page_fetch.decorative_images([changed], self.url), value)
+        for value in [attrs['srcset'].replace(' 376w', ' 375w', 1),
+                      attrs['srcset'].replace(' 376w', ' 0w', 1),
+                      attrs['srcset'].replace('crop=0%2C0%2C100%2C100', 'crop=1%2C0%2C100%2C100', 1),
+                      attrs['srcset'].replace('Rabbit_R1_top.JPG', 'other.JPG', 1),
+                      attrs['srcset'] + ',']:
+            changed = copy.deepcopy(record)
+            changed[0][2] = sorted({**attrs, 'srcset': value}.items())
+            self.assertIsNone(page_fetch.decorative_images([changed], self.url))
+
+    def test_distinct_crops_and_cap(self):
+        import copy
+        record = next(r for r in self.records if r[0][1] == 'img')
+        attrs = dict(record[0][2])
+        records = []
+        for n in range(5):
+            changed = copy.deepcopy(record)
+            changed[0][2] = sorted({k: v.replace('crop=0%2C0%2C100%2C100', f'crop={n}%2C0%2C100%2C100') for k, v in attrs.items()}.items())
+            records.append(changed)
+        self.assertEqual(len(page_fetch.decorative_images(records[:4], self.url)), 4)
+        self.assertIsNone(page_fetch.decorative_images(records, self.url))
