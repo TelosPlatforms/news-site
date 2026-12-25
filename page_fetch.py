@@ -274,9 +274,9 @@ class Visuals(HTMLParser):
                  and "upper-deck__icon" in self.ancestors[-1][1]
                  and self.ancestors[-2][0] == "div"
                  and "upper-deck" in self.ancestors[-2][1])
-        # Recognizable interface controls contain glyphs, not article evidence.
-        # Unknown buttons and explicitly labelled charts remain subject to review.
-        if (tag == "svg" and (badge or any(self.control_buttons)) and
+        # Preserve Verge control glyphs for exact-record recognition and fingerprinting.
+        # Other publishers retain their existing control behavior.
+        if (tag == "svg" and (badge or (self.publisher != "www.theverge.com" and any(self.control_buttons))) and
                 not re.search(r"chart|graph|plot|data|diagram", " ".join(
                     attrs.get(k) or "" for k in ("class", "id", "aria-label", "role")), re.I)):
             self.hidden_tag, self.hidden_depth = tag, 1
@@ -642,7 +642,7 @@ def fetch(url, strict=False, reviewed_digest=None, snapshot=False):
             raise ValueError("empty page")
         if strict:
             # Version the fingerprint: older snapshots may have missed visuals.
-            evidence = json.dumps(["visuals-v3", result, visuals.visuals], ensure_ascii=True, separators=(",", ":"))
+            evidence = json.dumps(["visuals-v4", result, visuals.visuals], ensure_ascii=True, separators=(",", ":"))
             digest = hashlib.sha256(evidence.encode("ascii")).hexdigest()
         if strict and reviewed_digest is not None and reviewed_digest != digest:
             raise ValueError("source changed since visual review")

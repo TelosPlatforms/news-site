@@ -500,6 +500,39 @@ class FactCheckTests(unittest.TestCase):
             self.assertEqual(fact_check.check(self.db, self.root), 0)
         self.assertIn("status: published", self.path.read_text())
 
+    def test_verge_later_image_failure_holds_and_excludes_article(self):
+        records = json.loads((ROOT / "tests/fixtures/verge_visuals.json").read_text())
+        self.url = "https://www.theverge.com/article"
+        self.items = [{"source": "Verge", "link": self.url}]
+        snapshot = {"visuals": records, "text": "Source evidence.", "digest": "a" * 64}
+        images = ["data:image/png;base64,YQ==", "data:image/png;base64,Yg==", "data:image/png;base64,Yw=="]
+        visual = "page contains visual or embedded material that requires manual review"
+        for scenario in ("material", "uncertain", "changed", "unavailable"):
+            with self.subTest(scenario=scenario):
+                self.make("The team announced the result.")
+                client = mock.Mock(_key="secret")
+                client.chat.return_value = json.dumps({"images": [
+                    {"index": n, "description": "Image evidence", "kind":
+                     scenario if n == 2 and scenario in ("material", "uncertain") else "decorative"}
+                    for n in range(1, 4)]})
+                results = images[:]
+                if scenario == "changed":
+                    results += [images[0], "data:image/png;base64,eA=="]
+                elif scenario == "unavailable":
+                    results += [images[0], None, None, None]
+                self.server.answer = json.loads(client.chat.return_value)
+                def page(url, strict=False, snapshot=False, **kwargs):
+                    return (snapshot_data, None) if snapshot else (None, visual)
+                snapshot_data = snapshot
+                with mock.patch.dict(os.environ, self.env), \
+                     mock.patch.object(fact_check, "fetch_page_result", side_effect=page), \
+                     mock.patch.object(fact_check, "fetch_raster_result", side_effect=results), \
+                     mock.patch.object(fact_check, "source_fingerprints", return_value=[(self.url, "a" * 64, "Source evidence.")]):
+                    result = fact_check.check_result(self.db, self.root, quiet=True)
+                self.assertEqual(result.held, 1)
+                self.assertIn("status: held", self.path.read_text())
+                self.assertEqual(build.build(self.db, self.root / "index.html"), 0)
+
     def test_visual_inspection_sends_images_and_fails_closed(self):
         snapshot = {"visuals": [[["start", "img", [["src", "https://example.com/image.jpg"]]]]],
                     "text": "Source evidence.", "digest": "a" * 64}
@@ -1479,3 +1512,61 @@ class VisualRetryTests(unittest.TestCase):
                 self.assertEqual(fact_check.inspect_decorative_source(object(), url, {}), expected)
                 self.assertEqual(fetch.call_count, count)
                 self.assertLessEqual(model.call_count, 1)
+
+class VergeVisualOrchestrationTests(unittest.TestCase):
+    def test_all_representatives_and_later_failures(self):
+        records = json.loads((ROOT / 'tests/fixtures/verge_visuals.json').read_text())
+        url = 'https://www.theverge.com/article'
+        urls = page_fetch.decorative_images(records, url)
+        self.assertEqual(len(urls), 3)
+        snapshot = {'visuals': records, 'text': 'Source evidence.', 'digest': 'a' * 64}
+        article = {'title': 'Rabbit', 'body': 'Source evidence.'}
+        images = [f'data:image/png;base64,{n}' for n in ('YQ==', 'Yg==', 'Yw==')]
+        descriptions = ['A product photo without informative display content',
+                        'An ordinary portrait', 'A product photograph']
+        def response(second='decorative'):
+            return json.dumps({'images': [
+                {'index': i + 1, 'description': desc,
+                 'kind': second if i == 1 else 'decorative'}
+                for i, desc in enumerate(descriptions)]})
+        for scenario in ('pass', 'material', 'uncertain', 'changed', 'unavailable'):
+            with self.subTest(scenario=scenario):
+                client = mock.Mock(_key='secret')
+                client.chat.return_value = response(scenario if scenario in ('material', 'uncertain') else 'decorative')
+                results = images[:]
+                if scenario == 'changed':
+                    results += [images[0], 'data:image/png;base64,eA==']
+                elif scenario == 'unavailable':
+                    results += [images[0], None, None, None]
+                elif scenario == 'pass':
+                    results += images
+                with mock.patch.object(fact_check, 'fetch_page_result', side_effect=[(snapshot, None), ('Source evidence.', None)]), \
+                     mock.patch.object(fact_check, 'fetch_raster_result', side_effect=results) as fetch:
+                    result = fact_check.inspect_decorative_source(client, url, article)
+                self.assertEqual(result[0], 'Source evidence.' if scenario == 'pass' else None)
+                sent = client.chat.call_args.args[0]
+                self.assertIn('ordinary product photograph', sent[0]['content'])
+                self.assertIn('meaningful or newly', sent[0]['content'])
+                self.assertEqual([part['image_url']['url'] for part in sent[1]['content'] if part['type'] == 'image_url'], images)
+                self.assertEqual([c.args[0] for c in fetch.call_args_list[:3]], urls)
+                if scenario == 'pass':
+                    self.assertEqual([c.args[0] for c in fetch.call_args_list[3:]], urls)
+                elif scenario in ('material', 'uncertain'):
+                    self.assertEqual(fetch.call_count, 3)
+                    self.assertIn('manual review', result[1])
+                elif scenario == 'changed':
+                    self.assertIn('changed', result[1])
+                else:
+                    self.assertEqual(fetch.call_count, 7)
+                    self.assertIn('unavailable', result[1])
+
+    def test_actual_parser_holds_meaningful_screen_or_number(self):
+        client = mock.Mock(_key='secret')
+        article = {'title': 'Product', 'body': 'An ordinary product.'}
+        for description in ('Screen shows a new test result', 'Display shows a meaningful number'):
+            client.chat.return_value = json.dumps({'images': [{'index': 1, 'description': description, 'kind': 'material'}]})
+            self.assertFalse(fact_check.ask_visual_model(client, article, 'https://www.theverge.com/a',
+                                                         'Source text', ['data:image/png;base64,YQ==']))
+        prompt = client.chat.call_args.args[0][0]['content']
+        self.assertIn('images\ncontaining meaningful text or numbers', prompt)
+        self.assertIn('informative display content must fail', prompt)

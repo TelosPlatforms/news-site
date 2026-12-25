@@ -433,7 +433,7 @@ sources, unsupported images, or more than four images.
 
 The gate recognizes some exact, previously inspected TechCrunch, Ars
 Technica and www.theverge.com inline UI glyphs (including Verge logos,
-notification, navigation and follow controls), plus Ars's identifiable loading spinner. Ars section
+notification, navigation and follow controls), plus Ars's identifiable loading spinner. Verge control SVGs are captured and must match an exact recognized record; changing one requires a new review. Ars section
 badges are recognized by the `upper-deck` and `upper-deck__icon` context rather
 than a list of glyph designs; SVGs labelled as charts or other data graphics
 are not exempt. Other changed or unknown glyphs still require review. For these publishers, known CDN resizing URL patterns are treated as variants

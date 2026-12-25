@@ -131,6 +131,9 @@ class Pages(BaseHTTPRequestHandler):
                         getattr(self.server, "image_version", "/chart.png") +
                         '"><figcaption>Benchmark comparison.</figcaption></figure>'
                         '</article></main>'),
+            "/verge-control": ('<article><p>Study results.</p><button aria-label="Search">'
+                              '<svg><path d="' + getattr(self.server, "svg_version", "M1 2") +
+                              '"></path></svg></button></article>'),
             "/review-svg": ('<article><p>Study results.</p><svg aria-label="bar chart">'
                             '<image href="/decorative" /><path d="' +
                             getattr(self.server, "svg_version", "M1 2") +
@@ -326,6 +329,23 @@ class PageFetchTests(unittest.TestCase):
         old_digest = hashlib.sha256(old.encode("ascii")).hexdigest()
         with self.assertRaisesRegex(ValueError, "source changed"):
             page_fetch.fetch(self.base + "/unlabelled-charts", strict=True, reviewed_digest=old_digest)
+
+    def test_verge_control_changes_invalidate_review_and_old_fingerprints(self):
+        import hashlib, json
+        visual_class = page_fetch.Visuals
+        with mock.patch.object(page_fetch, "Visuals", side_effect=lambda publisher: visual_class("www.theverge.com")):
+            snap = page_fetch.fetch(self.base + "/verge-control", strict=True, snapshot=True)
+            self.assertEqual(len(snap["visuals"]), 1)
+            self.assertIsNone(page_fetch.decorative_images(snap["visuals"], "https://www.theverge.com/story"))
+            self.assertEqual(page_fetch.fetch(self.base + "/verge-control", strict=True,
+                                              reviewed_digest=snap["digest"]), snap["text"])
+            old = json.dumps(["visuals-v3", snap["text"], []], ensure_ascii=True, separators=(",", ":"))
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                page_fetch.fetch(self.base + "/verge-control", strict=True,
+                                 reviewed_digest=hashlib.sha256(old.encode("ascii")).hexdigest())
+            self.server.svg_version = "M1 3"
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                page_fetch.fetch(self.base + "/verge-control", strict=True, reviewed_digest=snap["digest"])
 
     def test_review_fingerprint_includes_picture_source(self):
         snap = page_fetch.fetch(self.base + "/picture", strict=True, snapshot=True)
