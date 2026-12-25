@@ -57,9 +57,14 @@ Stories can age out of the 48-hour readiness window before their turn.
 The standalone `write` command remains unlimited.
 
 `update` runs collect, group, write, check and build in that order and prints
-one line: `update: N new items; N new stories; N articles written; N held;
-N published`. Written includes successful creations and rewrites; held counts
-holds produced by this check, and published counts newly checked drafts,
+one line: `update: N new items; N new stories; N articles written; N newly held;
+N outstanding holds; N published`. Written includes successful creations and rewrites.
+Newly held counts distinct stories on hold after this update that were not held
+before writing; retries and rewrites that remain held do not add to it. Outstanding
+holds counts all mapped drafts still marked held, including unchanged holds.
+Use `python3 newsroom.py held` to inspect their paths and reasons. If a snapshot
+cannot be read completely, dependent counts say `not available` and the update
+exits nonzero. Published counts newly checked drafts,
 rewrites and recoveries from holds, not successful revalidations or site totals.
 Counts say `not run` if a stage could not start; completed work is still counted after individual story
 failures. Skipped feeds are warnings. Fatal collection or grouping errors stop
@@ -81,8 +86,7 @@ Unchanged substantive holds are not automatically rechecked; edit the draft or
 use the standalone `check` for an explicit review. Holds identified as needing
 manual visual review also wait for an editor; transient inspection failures can
 be retried automatically. An ordinary visual-review hold is not an operational
-failure, though the summary only counts holds checked in that update; use `held`
-to see all outstanding holds.
+failure.
 
 To repeat immediately and then wait after each completed update:
 
