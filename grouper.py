@@ -72,6 +72,7 @@ class GroupResult:
     assigned: int
     ready: int
     updates: int
+    new_stories: int = 0
 
 
 def group(sources: list[dict], db_path: str | Path, *, now: datetime | None = None) -> GroupResult:
@@ -114,6 +115,7 @@ def group(sources: list[dict], db_path: str | Path, *, now: datetime | None = No
         # first recent item has no candidates, its decision itself is the probe.
         if not any(_in_window(row[3], now) for row in unassigned):
             _decision(client, None, [])
+        new_stories = 0
         for item_id, title, summary, published in unassigned:
             recent = _in_window(published, now)
             best_story = None
@@ -129,6 +131,7 @@ def group(sources: list[dict], db_path: str | Path, *, now: datetime | None = No
                         break
             if best_story is None:
                 best_story = connection.execute("INSERT INTO stories DEFAULT VALUES").lastrowid
+                new_stories += 1
             else:
                 connection.execute(
                     "UPDATE stories SET needs_update = 1 WHERE id = ? AND has_article = 1",
@@ -157,7 +160,7 @@ def group(sources: list[dict], db_path: str | Path, *, now: datetime | None = No
             "SELECT COALESCE(SUM(ready_to_write), 0), COALESCE(SUM(needs_update), 0) FROM stories"
         ).fetchone()
         connection.commit()
-        return GroupResult(len(unassigned), ready, updates)
+        return GroupResult(len(unassigned), ready, updates, new_stories)
     except BaseException:
         connection.rollback()
         raise

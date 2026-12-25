@@ -196,7 +196,7 @@ class BuildTests(unittest.TestCase):
     def test_old_checker_passes_are_invalidated_on_policy_migration(self):
         self.add(1, "Old policy", "2026-01-01T00:00:00Z")
         with sqlite3.connect(self.dbpath) as db:
-            db.execute("UPDATE checker_policy SET version=5")
+            db.execute("UPDATE checker_policy SET version=8")
         self.assertNotIn("Old policy", self.page())
         with sqlite3.connect(self.dbpath) as db:
             self.assertEqual(db.execute("SELECT verdict, digest, ever_published FROM article_checks").fetchone(),
@@ -254,6 +254,8 @@ class BuildTests(unittest.TestCase):
             db.close()
         self.assertNotIn("Older event", self.page())
         with mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)), \
+             mock.patch.object(fact_check, "source_fingerprints", side_effect=lambda article: [
+                 (url, "a" * 64, "source") for _, url in article["sources"]]), \
              mock.patch.object(fact_check, "ModelClient"), \
              mock.patch.object(fact_check, "ask_model", return_value=[]):
             self.assertEqual(fact_check.check(self.dbpath, self.root), 0)

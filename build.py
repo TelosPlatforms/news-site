@@ -559,6 +559,14 @@ def build_locked(db, out_path, base=DEFAULT_SITE):
     rendered = {a["slug"] + ".html": article_page(a, out.name, stylesheet) for a in articles}
     index = index_page(articles, stylesheet)
     rss = feed(articles, base)
+    manifest = json.dumps({"articles": sorted(new)})
+    def identical(path, content):
+        return path.is_file() and path.read_bytes() == content.encode("utf-8")
+
+    if (old == new and identical(root / MANIFEST, manifest)
+            and identical(out, index) and identical(root / "feed.xml", rss)
+            and all(identical(pages / name, content) for name, content in rendered.items())):
+        return len(articles)
     root.mkdir(parents=True, exist_ok=True)
     resolved_root = root.resolve()
     stage_parent = resolved_root.parent
@@ -572,15 +580,18 @@ def build_locked(db, out_path, base=DEFAULT_SITE):
         (stage / "feed").write_text(rss, encoding="utf-8")
         # A union journal makes newly installed pages recoverable after interruption.
         (stage / "journal").write_text(json.dumps({"articles": sorted(old | new)}), encoding="utf-8")
-        (stage / "manifest").write_text(json.dumps({"articles": sorted(new)}), encoding="utf-8")
+        (stage / "manifest").write_text(manifest, encoding="utf-8")
         pages.mkdir(exist_ok=True)
         os.replace(stage / "journal", root / MANIFEST)
         for name in rendered:
-            os.replace(stage / name, pages / name)
+            if not identical(pages / name, rendered[name]):
+                os.replace(stage / name, pages / name)
         for slug in old - new:
             (pages / (slug + ".html")).unlink(missing_ok=True)
-        os.replace(stage / "index", out)
-        os.replace(stage / "feed", root / "feed.xml")
+        if not identical(out, index):
+            os.replace(stage / "index", out)
+        if not identical(root / "feed.xml", rss):
+            os.replace(stage / "feed", root / "feed.xml")
         os.replace(stage / "manifest", root / MANIFEST)
     return len(articles)
 

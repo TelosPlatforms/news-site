@@ -23,16 +23,20 @@ The pipeline so far:
 Python 3.11 or newer. There is nothing to install: the project uses only the
 standard library, and the tests run with the built-in `unittest` runner.
 
-## Model settings
+## Run the newsroom locally
 
-`group`, `write` and `check` share these settings for an OpenAI-compatible
-model service:
+From the repository root, configure an OpenAI-compatible model and run:
 
 ```sh
 export NEWS_MODEL_URL="https://your-model-host.example/v1"
 export NEWS_MODEL_API_KEY="your-api-key"
 export NEWS_MODEL="your-model-name"
+export NEWS_MAX_ARTICLES_PER_RUN=5
+python3 newsroom.py update
+python3 -m http.server -d public
 ```
+
+## Model settings
 
 `NEWS_MODEL_URL` accepts an HTTP(S) host root, any base path (such as `/v1`
 or `/custom`), or a full `/chat/completions` endpoint. Surrounding whitespace
@@ -40,8 +44,69 @@ and trailing slashes are removed; `/chat/completions` is appended only if not
 already present. Hostnames are normalized to IDNA ASCII. Credentials, nonempty
 queries or fragments, invalid hosts and ports, and internal ASCII whitespace or
 control characters are rejected. The provider must actually serve the resulting path.
+`NEWS_MODEL_API_KEY` is its secret bearer key; and `NEWS_MODEL` is the model name.
 Protect the API key as a secret. The shared client does not follow redirects,
 and limits responses to 1 MiB and requests to a 30-second total deadline.
+The endpoint must
+also support image inputs for automatic visual inspection. Keep the key private.
+`NEWS_MAX_ARTICLES_PER_RUN` is a strictly positive integer, default 5. It bounds
+distinct stories attempted by the writer per update, including failed attempts,
+rewrites and recovery of a pending write. Excess work stays queued, and a
+SQLite cursor rotates the queue so a failing story does not monopolize it.
+Stories can age out of the 48-hour readiness window before their turn.
+The standalone `write` command remains unlimited.
+
+`update` runs collect, group, write, check and build in that order and prints
+one line: `update: N new items; N new stories; N articles written; N held;
+N published`. Written includes successful creations and rewrites; held counts
+holds produced by this check, and published counts newly checked drafts,
+rewrites and recoveries from holds, not successful revalidations or site totals.
+Counts say `not run` if a stage could not start; completed work is still counted after individual story
+failures. Skipped feeds are warnings. Fatal collection or grouping errors stop
+later stages; after writer or checker errors the remaining stages still run
+where possible, without making unchecked content eligible. Errors go to stderr
+and make the command exit nonzero. A failed build may leave `public/` stale or
+partly updated: **do not deploy it** until a successful rebuild. An unchanged
+update still runs every stage and grouping's model availability probe. Queued
+stories, pending writes and retryable operational holds can still need work.
+For published articles, each update re-fetches the checked source evidence and
+compares its text and visible-evidence fingerprint to the last successful
+check, whether automated or editor-reviewed. Changed or unavailable evidence
+withdraws the old digest before rechecking; an unavailable source is held and reported as an operational
+failure. Publications without a saved fingerprint are rechecked once.
+Unchanged evidence needs no checker model call. Fingerprints cannot detect
+changes to remotely served image or video bytes when the page references remain
+the same; a human must review visual material and source changes.
+Unchanged substantive holds are not automatically rechecked; edit the draft or
+use the standalone `check` for an explicit review. Holds identified as needing
+manual visual review also wait for an editor; transient inspection failures can
+be retried automatically. An ordinary visual-review hold is not an operational
+failure, though the summary only counts holds checked in that update; use `held`
+to see all outstanding holds.
+
+To repeat immediately and then wait after each completed update:
+
+```sh
+python3 newsroom.py run --every 10m
+```
+
+Intervals are positive whole numbers followed by `s`, `m` or `h`, for example
+`30s`, `10m` or `1h`. Failures are logged and the next cycle still runs; Ctrl-C
+or termination stops the loop. `update` and `run` exclusively create
+`data/newsroom.lock`; `run` holds it for its lifetime. A competing command
+fails immediately. A crash can leave the lock behind: check its recorded PID
+and verify no newsroom process is running before removing that file. This lock
+only covers these two commands in this checkout, not standalone stages, editors,
+other checkouts or distributed hosts. Do not run those concurrently against
+shared state.
+
+The article limit is **not** a total cost limit: grouping can make many model
+calls, and retries, fact checking and visual inspection make additional calls.
+Real sources with charts, embeds or other visual evidence can be held for an
+editor rather than published. Inspect the full linked pages and use the visual
+review procedure below; a few model passes do not establish factual accuracy.
+The checked site is sorted by source publication time, not necessarily event
+time. Hosted scheduling and deployment remain separate work.
 
 ## Collect
 
@@ -237,9 +302,9 @@ relative to this repository, regardless of the current directory. YAML front
 matter contains a title, the original UTC date and creation timestamp
 (`published_at`), `updated: null` or a UTC ISO
 timestamp, `status: draft`, and distinct source names and links. The Markdown
-body ends with a source list. The writer asks for 200–500 words when supported
-but never padding: short and overlong results remain drafts for the checker to
-hold. Creation and updates are both ineligible until checked. The writer asks
+body ends with a source list. The writer asks for no more than 500 words and no
+padding: short briefs are allowed when sources say little. Overlong results
+remain drafts for the checker to hold. Creation and updates are both ineligible until checked. The writer asks
 for plain paragraphs and ordinary links, without headings, lists, code blocks,
 tables, images, HTML or reference links; the checker rejects unsupported syntax.
 
@@ -327,8 +392,9 @@ mapping paths, even if `--articles-dir` changes. `check` uses the shared
 [model settings](#model-settings) and refusal handling. An invalid model URL
 with all settings present fails before opening the database, even on an empty
 queue. Missing settings cause a hold only if a model is needed; an empty queue
-and an unchanged checked publication do not call the model. `held` needs no
-model settings. `check` prints published, held, unchanged and failed counts. It exits
+and a checked publication with unchanged source evidence do not call the model.
+Both standalone and automatic checks re-fetch published source evidence. `held`
+needs no model settings. `check` prints published, held, unchanged and failed counts. It exits
 0 for successful checks including ordinary holds; database, filesystem, source
 fetch and model operational failures exit 1. Malformed front matter cannot be
 safely updated and is reported as an error. Other articles continue.
@@ -399,9 +465,13 @@ the same extracted text and visual references or inline content before
 using the review; unrelated markup can change, although changed visible visuals
 anywhere on the page require a new review. Snapshots from earlier visual-gate
 versions must be captured and reviewed again. Reviews cannot be reused for a
-different draft, even if the source is the same. It supplies the extract
-and notes to the model, which still
-checks the article; a review does not authorize publication by itself. Repeat
+different draft, even if the source is the same. It supplies the extract and
+labeled notes to the model, while keeping the raw text separate for evidence
+comparison. The model still checks the article; a review does not authorize
+publication by itself. A successful
+check saves the installed article digest and verified source fingerprints, so
+later updates keep it published only while the article and all source evidence
+still match. Repeat
 `--reviewed-source` for multiple sources. Changed pages require a new snapshot
 and review; transient remote images, videos and embeds can change independently
 of HTML and must also be checked by the editor. Treat the JSON files as trusted
@@ -426,7 +496,9 @@ used, a third, independent numerical audit compares the draft's numerical scope,
 baselines and averages against the text and transcribed visual evidence; it too
 can hold the draft or fail operationally. A separate editorial audit holds
 redundant filler or generic background that does not advance the specific news,
-while allowing distinct substantive facts, limits and context. When a measured
+while allowing distinct substantive facts, limits and context. It also checks
+that a reported change includes the relevant source-provided prior state, even
+for qualitative changes and short briefs. When a measured
 result is the news, it also checks that the opening gives the main result and its
 source-provided baseline before explaining the mechanics. This too is a
 probabilistic judgment and can need editorial correction. Successful checks
@@ -449,13 +521,13 @@ require explicit evidence before claiming that the publisher omitted or withheld
 information. An extract's silence does not establish what a linked page contains.
 Previously published digests are invalidated on database migration because
 earlier checks could miss visuals, recommendation prerequisites, nested quotations,
-news-first ordering, padding, or a mismatch between a chart and a claim; run `check` again and review any visual sources
+news-first ordering, padding, relevant prior states, or a mismatch between a chart and a claim; run `check` again and review any visual sources
 and their claims in the specific draft.
 Future prompt-only changes do not automatically recheck unchanged publications;
 edit them or reset them to draft and recheck if review finds a missing condition.
 
 The body, including the final Sources section but excluding front matter,
-must contain 200–500 words inclusive. The count replaces ordinary Markdown
+must contain news text and at most 500 words. The count replaces ordinary Markdown
 links with their labels and counts whitespace-separated tokens, so heading and
 list markers count too. Direct straight or curly single/double quotations and
 contiguous block quotations may contain at most 30 words by the same convention;
@@ -564,7 +636,7 @@ python3 build.py --db data/news.db --out public/index.html --site-url https://ex
 The old `--data` and `--articles-dir` build options are removed; `data/stories.json` remains
 an unused example. A build updates only local static output: deployments must
 run check before build and redeploy, including when an article is held or
-removed. There is no automated update or deployment command yet.
+removed. `update` automates the local pipeline, not deployment.
 
 The builder stages output outside the site and keeps `.news-site-manifest.json`
 to remove only its own stale article pages. An invalid manifest, unsafe symlink
@@ -593,11 +665,15 @@ request and response handling, readiness, update state and rollback with saved
 responses; the writer exercises the CLI, a local fake model and recovery.
 Checker tests cover passing and unsupported claims, missing links, quotation
 and length boundaries, malformed results and holds with a fake model; build
-tests cover checked digests, escaping and ordering. No model key is needed.
+tests cover checked digests, escaping and ordering. Update tests run the CLI
+with saved RSS and Atom feeds and a local fake model, including a settled
+second update, editor approval and evidence changes, capped creations and
+rewrites, partial-failure withdrawal, unavailable counts and locking. No model
+key is needed.
 
 ## Layout
 
-- `newsroom.py` — pipeline CLI with `collect`, `group`, `write`, `check`, `held` and `source-snapshot`.
+- `newsroom.py` — pipeline CLI with `update`, `run`, `collect`, `group`, `write`, `check`, `held` and `source-snapshot`.
 - `collector.py` — feed collection: load sources, fetch, parse RSS/Atom,
   clean links and write to SQLite.
 - `grouper.py` — group SQLite items into stories and maintain their state.

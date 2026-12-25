@@ -155,7 +155,7 @@ class GroupTests(unittest.TestCase):
         self.insert("second", "details", "Feed B")
         self.insert("third", "more", "Feed C")
         self.answers = [response(), response(1), response(1)]
-        self.assertEqual(self.group(), grouper.GroupResult(3, 1, 0))
+        self.assertEqual(self.group(), grouper.GroupResult(3, 1, 0, 1))
         self.assertEqual(self.query("SELECT story_id FROM items"), [(1,), (1,), (1,)])
         request, timeout = self.requests[2]
         self.assertEqual(request.full_url, "https://model.example/v1/chat/completions")
@@ -236,7 +236,7 @@ class GroupTests(unittest.TestCase):
         for i, date in enumerate(((NOW - timedelta(days=5)).isoformat(), (NOW + timedelta(days=1)).isoformat(), "bad")):
             self.insert(f"secret archive {i}", published=date)
         self.write_sources(trusted=("Feed A",))
-        self.assertEqual(self.group(), grouper.GroupResult(3, 0, 0))
+        self.assertEqual(self.group(), grouper.GroupResult(3, 0, 0, 3))
         self.assertEqual(self.query("SELECT story_id FROM items ORDER BY id"), [(1,), (2,), (3,)])
         self.assertEqual(self.payloads(), [{"item": None, "candidates": []}])
         self.assertNotIn("secret archive", str(self.requests[0][0].data))
@@ -249,7 +249,7 @@ class GroupTests(unittest.TestCase):
             self.insert(title, published=published)
         self.insert("recent two", source="Feed B")
         self.answers = [response(), response(1)]
-        self.assertEqual(self.group(), grouper.GroupResult(5, 1, 0))
+        self.assertEqual(self.group(), grouper.GroupResult(5, 1, 0, 4))
         self.assertEqual(self.query("SELECT story_id FROM items ORDER BY id"),
                          [(1,), (2,), (3,), (4,), (1,)])
         self.assertEqual(len(self.requests), 2)
@@ -272,7 +272,7 @@ class GroupTests(unittest.TestCase):
         self.insert("first report", source="Feed A")
         self.insert("second report", source="Feed A")
         self.answers = [response(), response(1)]
-        self.assertEqual(self.group(), grouper.GroupResult(2, 0, 0))
+        self.assertEqual(self.group(), grouper.GroupResult(2, 0, 0, 1))
         self.assertEqual(self.query("SELECT story_id FROM items ORDER BY id"), [(1,), (1,)])
         self.assertEqual(self.query("SELECT ready_to_write FROM stories WHERE id=1"), [(0,)])
 
@@ -289,7 +289,7 @@ class GroupTests(unittest.TestCase):
         self.insert("two sources", source="Feed B")
         self.insert("two sources second", source="Feed C")
         self.answers = [response(), response(), response(), response(3)]
-        self.assertEqual(self.group(), grouper.GroupResult(4, 2, 0))
+        self.assertEqual(self.group(), grouper.GroupResult(4, 2, 0, 3))
         self.assertEqual(self.query("SELECT ready_to_write FROM stories ORDER BY id"), [(1,), (0,), (1,)])
         self.write_sources(trusted=("Feed B",))
         self.group()
@@ -363,7 +363,7 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT story_id FROM items"), [(None,), (None,), (None,)])
         self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name IN ('stories', 'items_story_id')"), [])
         self.answers = [response(), response(1), response()]
-        self.assertEqual(self.group(), grouper.GroupResult(3, 1, 0))
+        self.assertEqual(self.group(), grouper.GroupResult(3, 1, 0, 2))
         self.execute("UPDATE stories SET has_article=1 WHERE id=1")
         self.insert("fourth")
         self.insert("fifth")

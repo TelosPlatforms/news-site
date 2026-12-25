@@ -153,7 +153,8 @@ class WriterTests(unittest.TestCase):
             f"import sys\nsys.path.insert(0, {str(ROOT)!r})\n"
             "import writer\nwriter.fetch_page = lambda url: None\n"
             "import fact_check\n"
-            "fact_check.fetch_page_result = lambda url, strict=False: ('Source evidence.', None)\n"
+            "fact_check.fetch_page_result = lambda url, strict=False, snapshot=False, **kw: "
+            "({'text': 'Source evidence.', 'digest': 'a'*64, 'visuals': []}, None) if snapshot else ('Source evidence.', None)\n"
         )
         patcher = mock.patch.object(writer, "fetch_page", return_value=None)
         patcher.start()
