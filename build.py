@@ -308,6 +308,11 @@ def teaser(body):
                      r"Hon|Rev|Gen|Gov|Sen|Rep|Pres|Capt|Col|Lt|Sgt|Cmdr)\.$",
                      ending, re.I):
             continue
+        # A month abbreviation followed by a day is not the end of the lead.
+        if (re.search(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.$",
+                      ending, re.I)
+                and re.match(r"\s+\d{1,2}\b", text[match.end():])):
+            continue
         # A company suffix can also end a sentence: a following capitalized
         # word usually starts the next one, whereas lowercase or an acronym
         # typically continues the current sentence.

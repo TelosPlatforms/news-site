@@ -315,6 +315,103 @@ class FactCheckTests(unittest.TestCase):
         self.assertIn("not enough", self.server.requests[1][1]["messages"][0]["content"])
         self.assertIn("surrounding context", self.server.requests[1][1]["messages"][0]["content"])
 
+    def test_short_brief_passes_existing_audits_and_only_short_prompt_is_extended(self):
+        self.make("The company released a tool in beta. Its cloud service cannot read existing data.")
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertIn("status: published", self.path.read_text())
+        self.assertEqual(len(self.server.requests), 3)
+        prompt = self.server.requests[2][1]["messages"][0]["content"]
+        for phrase in ("first sentence", "what happened and who did it", "central news",
+                       "material qualifications", "earlier", "baselines", "Name each material omission",
+                       "Do not invent facts or require every source detail"):
+            self.assertIn(phrase.lower(), prompt.lower())
+        self.make("word " * 196)  # 200 with Sources
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertNotIn("For this draft under 200 words", self.server.requests[-1][1]["messages"][0]["content"])
+
+    def test_short_findings_remain_held_until_corrected_or_reset(self):
+        cases = [
+            ("The company released a tool.", "The central news was a beta launch."),
+            ("The company released a tool.", "The cloud server cannot read existing data."),
+            ("The company raised the price.", "The previous price was $5."),
+            ("The company launched the service for $1.", "The claimed $1 price is unsupported."),
+            ("The company released a tool. Apps help people do tasks.", "Generic app background is padding."),
+        ]
+        passed = {"status": "pass", "unsupported_claims": []}
+        for body, finding in cases:
+            with self.subTest(finding=finding):
+                self.make(body)
+                failed = {"status": "fail", "unsupported_claims": [finding]}
+                self.server.answers = ([failed] if "unsupported" in finding else [passed, passed, failed])
+                self.assertEqual(self.cli().returncode, 0)
+                self.assertIn(finding, self.path.read_text())
+                self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
+                self.assertEqual(self.cli().returncode, 0)
+                self.assertIn(finding, self.path.read_text())
+                article = fact_check.parse(self.path.read_bytes())
+                self.path.write_bytes(fact_check.with_status(article, "draft", []))
+                self.assertEqual(self.cli().returncode, 0)
+                self.assertIn("status: published", self.path.read_text())
+
+    def test_short_editorial_errors_fail_closed(self):
+        passed = json.dumps({"status": "pass", "unsupported_claims": []})
+        for failure in ('{"status":"pass","unsupported_claims":["contradiction"]}',
+                        ModelError("refusal"), ModelError("timeout"), ModelError("HTTP 402")):
+            with self.subTest(failure=failure):
+                self.make("The company released a tool in beta.")
+                client = mock.Mock(_key="secret")
+                client.chat.side_effect = [passed, passed, failure]
+                with mock.patch.object(fact_check, "ModelClient", return_value=client), \
+                     mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)):
+                    self.assertEqual(fact_check.check(self.db, self.root), 1)
+                self.assertIn("Fact check unavailable", self.path.read_text())
+                self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
+
+    def test_short_holds_migrate_only_exact_obsolete_length_reason(self):
+        length = "Body has 12 words; required range is 200–500 including Sources."
+        for extra, typed, expected in [
+            ([], None, []),
+            ([], [], []),
+            (["Unsupported claim: price is wrong"], None, ["Unsupported claim: price is wrong"]),
+            (["Editorial issue: missing baseline"], None, ["Editorial issue: missing baseline"]),
+            (["Fact check unavailable: timeout", "Cannot read complete source: URL (timeout)"], None, []),
+            ([], [length], [length]),
+            (["Body has 200 words; required range is 200–500 including Sources."], None,
+             ["Body has 200 words; required range is 200–500 including Sources."]),
+            (["Body has 12 words; required range is 200–500 including Sources!"], None,
+             ["Body has 12 words; required range is 200–500 including Sources!"]),
+        ]:
+            with self.subTest(extra=extra, typed=typed):
+                self.make("The company released a tool in beta.")
+                article = fact_check.parse(self.path.read_bytes())
+                content = fact_check.with_status(article, "held", [length] + extra)
+                self.path.write_bytes(content)
+                with sqlite3.connect(self.db) as db:
+                    db.execute("DELETE FROM article_check_findings")
+                    db.execute("DELETE FROM article_checks")
+                    db.execute("INSERT INTO article_checks VALUES (1, 'held', ?, 0)", (writer.digest(content),))
+                    if typed is not None:
+                        db.execute("INSERT INTO article_check_findings VALUES (1, ?, ?)",
+                                   (writer.digest(content), json.dumps(typed)))
+                before = len(self.server.requests)
+                self.assertEqual(self.cli().returncode, 0)
+                self.assertEqual(len(self.server.requests) - before, 3)
+                result = fact_check.parse(self.path.read_bytes())
+                self.assertEqual(result["status"], "held" if expected else "published")
+                self.assertEqual(result["reasons"], expected)
+
+    def test_no_visible_main_text_is_held(self):
+        for main in ("", "   ", ">\n\n>", "&nbsp;", "&#x200b;"):
+            with self.subTest(main=main):
+                self.make("placeholder")
+                text = self.path.read_text().replace("placeholder\n\n## Sources", main + "\n\n## Sources")
+                self.path.write_text(text)
+                reasons = fact_check.deterministic(fact_check.parse(self.path.read_bytes()))
+                self.assertIn("Article has no news text.", reasons)
+                self.assertEqual(self.cli().returncode, 0)
+                self.assertIn("status: held", self.path.read_text())
+                self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
+
     def test_review_records_for_same_source_can_cover_different_drafts(self):
         paths = []
         for i in (1, 2):
@@ -332,7 +429,7 @@ class FactCheckTests(unittest.TestCase):
             fact_check.read_reviews([paths[0], paths[0]])
 
     def test_reviewed_chart_gets_independent_numerical_audit(self):
-        self.make("The company said gains were up to 4.5 times across all tests. " + "fact " * 188)
+        self.make("The company said gains were up to 4.5 times across all tests.")
         review = self.root / "review.json"
         review.write_text(json.dumps({
             "url": self.url, "digest": "a" * 64, "text": "The mean was 4.5 times.",
@@ -537,6 +634,7 @@ class FactCheckTests(unittest.TestCase):
             self.assertIsNone(fact_check.inspect_decorative_source(client, self.url, article)[0])
 
     def test_cli_visual_inspection_publishes_artwork_but_holds_chart(self):
+        self.make("The company released a tool in beta.")
         (self.root / "sitecustomize.py").write_text(
             "import fact_check\n"
             "def fetch(url, strict=False, snapshot=False, reviewed_digest=None):\n"
@@ -807,6 +905,7 @@ class FactCheckTests(unittest.TestCase):
             self.make(" ".join(["word"] * (n - 4)))
             article = fact_check.parse(self.path.read_bytes())
             reasons = fact_check.deterministic(article)
+            self.assertEqual(writer.word_count(article["body"]), n)
             self.assertEqual(any("Body has" in r for r in reasons), n == 501, reasons)
         for n in (30, 31):
             for opening, closing in [('"', '"'), ('“', '”'), ("‘", "’"), ("'", "'")]:

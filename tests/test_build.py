@@ -61,6 +61,48 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("2 sources", page)
         self.assertLess(page.index("<p>fact"), page.index("<h3>Sources</h3>"))
 
+    def test_newly_checked_brief_renders_without_invalidating_existing_publication(self):
+        self.add(1, "Existing publication", "2026-01-01T00:00:00Z")
+        path = self.add(2, "Brief", "2026-02-01T00:00:00Z")
+        source = [{"source": "Source", "link": "https://example.com/2"}]
+        path.write_bytes(writer.render("Brief", "The company released a tool in beta.", source,
+                                       "2026-01-01", None))
+        with mock.patch.object(fact_check, "fetch_page_result", return_value=("source", None)), \
+             mock.patch.object(fact_check, "source_fingerprints", side_effect=lambda article: [
+                 (url, "a" * 64, "source") for _, url in article["sources"]]), \
+             mock.patch.object(fact_check, "ModelClient"), \
+             mock.patch.object(fact_check, "ask_model", return_value=[]):
+            self.assertEqual(fact_check.check(self.dbpath, self.root), 0)
+        page = self.page()
+        article = (self.out.parent / "articles/2.html").read_text()
+        for output in (page, article):
+            self.assertIn("The company released a tool in beta.", output)
+            self.assertIn('href="https://example.com/2"', output)
+        self.assertLess(page.index("Brief"), page.index("Existing publication"))
+        rss = ET.parse(self.out.parent / "feed.xml")
+        self.assertEqual([x.findtext("title") for x in rss.findall("./channel/item")],
+                         ["Brief", "Existing publication"])
+        self.assertEqual(rss.findtext("./channel/item/description"), "The company released a tool in beta.")
+        with sqlite3.connect(self.dbpath) as db:
+            self.assertEqual(db.execute("SELECT verdict FROM article_checks WHERE story_id=1").fetchone(),
+                             ("published",))
+
+        checked = path.read_bytes()
+        path.write_bytes(checked + b" edited")
+        self.assertNotIn("Brief", self.page())
+        path.write_bytes(checked)
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("INSERT INTO pending_writes VALUES (2, ?, '2026-01-01', X'00', NULL, '[]')", (str(path),))
+        self.assertNotIn("Brief", self.page())
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("DELETE FROM pending_writes")
+            db.execute("UPDATE article_checks SET digest='mismatch' WHERE story_id=2")
+        self.assertNotIn("Brief", self.page())
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("UPDATE article_checks SET verdict='held', digest=? WHERE story_id=2",
+                       (writer.digest(checked),))
+        self.assertNotIn("Brief", self.page())
+
     def test_front_page_includes_every_checked_story_beyond_rss_limit(self):
         for sid in range(1, 32):
             self.add(sid, f"Article {sid:02d}", f"2026-01-{sid:02d}T00:00:00Z")
@@ -207,6 +249,10 @@ class BuildTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", build.markdown('A <script>bad</script>.'))
         self.assertNotIn('href="javascript:', build.markdown('[bad](javascript:alert)'))
         self.assertEqual(build.teaser("Dr. Smith reported a result. More context."), "Dr. Smith reported a result.")
+        self.assertEqual(build.teaser("The company announced it on Dec. 24, 2026. More context."),
+                         "The company announced it on Dec. 24, 2026.")
+        self.assertEqual(build.teaser("The company announced it last Dec. More context."),
+                         "The company announced it last Dec.")
         path = self.add(1, "First", "2026-01-01T00:00:00Z")
         self.page()
         unrelated = self.out.parent / "articles" / "unrelated.html"
