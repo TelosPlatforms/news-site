@@ -1039,6 +1039,13 @@ fact_check.install(CrashDB(), 1, path, original, content, "published", False)
     def test_empty_queue_needs_no_model_and_pending_is_ineligible(self):
         with sqlite3.connect(self.db) as db:
             db.execute("DELETE FROM article_mapping")
+        before = self.db.read_bytes()
+        invalid = self.cli(env={**self.env, "NEWS_MODEL_URL": "file:///v1"})
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stderr, "error: invalid NEWS_MODEL_URL "
+                         "(expected an HTTP(S) base or chat-completions endpoint)\n")
+        self.assertEqual(invalid.stdout, "")
+        self.assertEqual(self.db.read_bytes(), before)
         env = {k: v for k, v in self.env.items() if not k.startswith("NEWS_MODEL")}
         self.assertEqual(self.cli(env=env).returncode, 0)
         self.assertEqual(self.cli("held", env=env).returncode, 0)
@@ -1048,6 +1055,20 @@ fact_check.install(CrashDB(), 1, path, original, content, "published", False)
             db.execute("INSERT INTO pending_writes VALUES (1, ?, '2026-01-01', X'00', NULL, '[]')", (str(self.path),))
         self.assertEqual(self.cli().returncode, 1)
         self.assertEqual(len(self.server.requests), 0)
+
+    def test_client_constructed_once_for_visual_and_audits(self):
+        marker = mock.Mock()
+        with mock.patch.object(fact_check, "ModelClient", return_value=marker) as factory, \
+             mock.patch.object(fact_check, "fetch_page_result",
+                               return_value=(None, "page contains visual or embedded material that requires manual review")), \
+             mock.patch.object(fact_check, "inspect_decorative_source",
+                               return_value=("source evidence", None)) as visual, \
+             mock.patch.object(fact_check, "ask_model", return_value=[]) as audit:
+            self.assertEqual(fact_check.check(self.db, self.root), 0)
+        factory.assert_called_once_with()
+        self.assertIs(visual.call_args.args[0], marker)
+        self.assertEqual(audit.call_count, 3)
+        self.assertTrue(all(call.args[0] is marker for call in audit.call_args_list))
 
     def route_page_worker(self):
         worker = self.root / "page_worker.py"

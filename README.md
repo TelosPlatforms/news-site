@@ -23,6 +23,26 @@ The pipeline so far:
 Python 3.11 or newer. There is nothing to install: the project uses only the
 standard library, and the tests run with the built-in `unittest` runner.
 
+## Model settings
+
+`group`, `write` and `check` share these settings for an OpenAI-compatible
+model service:
+
+```sh
+export NEWS_MODEL_URL="https://your-model-host.example/v1"
+export NEWS_MODEL_API_KEY="your-api-key"
+export NEWS_MODEL="your-model-name"
+```
+
+`NEWS_MODEL_URL` accepts an HTTP(S) host root, any base path (such as `/v1`
+or `/custom`), or a full `/chat/completions` endpoint. Surrounding whitespace
+and trailing slashes are removed; `/chat/completions` is appended only if not
+already present. Hostnames are normalized to IDNA ASCII. Credentials, nonempty
+queries or fragments, invalid hosts and ports, and internal ASCII whitespace or
+control characters are rejected. The provider must actually serve the resulting path.
+Protect the API key as a secret. The shared client does not follow redirects,
+and limits responses to 1 MiB and requests to a 30-second total deadline.
+
 ## Collect
 
 From the repo root:
@@ -96,19 +116,8 @@ python3 newsroom.py group
 python3 newsroom.py group --sources sources.json --db data/news.db
 ```
 
-Grouping uses the same model settings as the article writer. Configure all
-three before every invocation:
-
-```sh
-export NEWS_MODEL_URL="https://your-model-host.example/v1"
-export NEWS_MODEL_API_KEY="your-api-key"
-export NEWS_MODEL="your-model-name"
-python3 newsroom.py group
-```
-
-The URL is an OpenAI-compatible HTTP(S) base URL ending in `/v1`; requests go
-to its `/chat/completions` endpoint. Redirects are not followed, to avoid
-forwarding credentials. Protect the API key as a secret. Every run
+Configure all three [model settings](#model-settings) before every invocation.
+Every run
 requires a working model, even if there are no items to compare. If settings
 are missing, the service is unavailable, or an answer is unusable, the command
 prints an `error: …` to stderr, exits non-zero, and rolls back the entire run,
@@ -209,21 +218,14 @@ the same event are together and different events are apart.
 
 ## Write
 
-Configure `NEWS_MODEL_URL`, `NEWS_MODEL_API_KEY` and `NEWS_MODEL` as above,
-then run:
+Configure the [model settings](#model-settings), then run:
 
 ```sh
 python3 newsroom.py write
 python3 newsroom.py write --db data/news.db --articles-dir articles
 ```
 
-Unlike `group`, `write` accepts any HTTP(S) API base URL (for example
-`https://host/v1` or `https://host/custom`) or the full
-`https://host/v1/chat/completions` endpoint. It appends `/chat/completions`
-only to a base URL. Internationalized hostnames are sent in IDNA ASCII form.
-URLs cannot include credentials, a query or a fragment.
-Both commands use the shared client, which rejects redirects and bounds model
-requests and responses. Missing settings exit 2 before accessing the database
+Missing or invalid settings exit 2 before accessing the database
 or output directory. Run `group` first; an absent or ungrouped database is an
 error. Empty queues do not contact the model. The command reports created,
 updated and failed counts, continues after individual failures, and exits 1 if
@@ -321,11 +323,12 @@ python3 newsroom.py held --db data/news.db --articles-dir articles
 
 Defaults are the repository's `data/news.db` and `articles/`, independent of
 the current directory. Both use the database's existing **absolute** article
-mapping paths, even if `--articles-dir` changes. `check` uses exactly the
-writer's `NEWS_MODEL_URL`, `NEWS_MODEL_API_KEY` and `NEWS_MODEL` settings,
-endpoint forms, bounded transport and refusal handling. An empty queue and an
-unchanged checked publication do not call the model; `held` needs no model
-settings. `check` prints published, held, unchanged and failed counts. It exits
+mapping paths, even if `--articles-dir` changes. `check` uses the shared
+[model settings](#model-settings) and refusal handling. An invalid model URL
+with all settings present fails before opening the database, even on an empty
+queue. Missing settings cause a hold only if a model is needed; an empty queue
+and an unchanged checked publication do not call the model. `held` needs no
+model settings. `check` prints published, held, unchanged and failed counts. It exits
 0 for successful checks including ordinary holds; database, filesystem, source
 fetch and model operational failures exit 1. Malformed front matter cannot be
 safely updated and is reported as an error. Other articles continue.

@@ -20,6 +20,22 @@ class ModelError(Exception):
     """Configuration, transport or response failure from the model service."""
 
 
+class MissingModelSettings(ModelError):
+    """One or more model settings were not supplied."""
+
+
+class InvalidModelURL(ModelError):
+    """The configured model address is not permitted."""
+
+
+def valid_host(parts):
+    host = parts.hostname
+    if not host or any(c.isspace() or c in "\\<>\"'()%" for c in host):
+        return False
+    host.encode("idna")
+    return True
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Do not forward bearer credentials to a redirect target."""
 
@@ -82,18 +98,25 @@ class ModelClient:
         values = [os.environ.get(name, "").strip() for name in names]
         missing = [name for name, value in zip(names, values) if not value]
         if missing:
-            raise ModelError("missing model settings: " + ", ".join(missing))
-        self.url, self._key, self.model = values
+            raise MissingModelSettings("missing model settings: " + ", ".join(missing))
+        url, self._key, self.model = values
         try:
-            parts = urllib.parse.urlsplit(self.url)
-            if (parts.scheme not in ("http", "https") or not parts.hostname
+            parts = urllib.parse.urlsplit(url)
+            if (parts.scheme not in ("http", "https") or not valid_host(parts)
                     or parts.username is not None or parts.password is not None
-                    or parts.query or parts.fragment or not parts.path.rstrip("/").endswith("/v1")):
+                    or parts.query or parts.fragment or parts.port == 0
+                    or any(ord(c) <= 32 or ord(c) == 127 for c in url)):
                 raise ValueError
-            _ = parts.port
-        except ValueError:
-            raise ModelError("invalid NEWS_MODEL_URL (expected an HTTP(S) base URL ending in /v1)") from None
-        self.url = self.url.rstrip("/") + "/chat/completions"
+            port = parts.port
+            host = parts.hostname.encode("idna").decode("ascii")
+            if parts.netloc.startswith("["):
+                host = "[" + host + "]"
+            authority = host + (f":{port}" if port is not None else "")
+            url = urllib.parse.urlunsplit((parts.scheme, authority, parts.path, "", ""))
+        except (ValueError, UnicodeError):
+            raise InvalidModelURL("invalid NEWS_MODEL_URL (expected an HTTP(S) base or chat-completions endpoint)") from None
+        url = url.rstrip("/")
+        self.url = url if url.endswith("/chat/completions") else url + "/chat/completions"
 
     def chat(self, messages: list[dict]) -> str:
         """Return the assistant's text, without exposing provider errors or secrets."""

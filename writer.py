@@ -17,7 +17,7 @@ from pathlib import Path
 
 import collector
 import build
-from model_client import ModelClient, ModelError
+from model_client import ModelClient, ModelError, valid_host
 from page_fetch import fetch_page
 
 DEFAULT_ARTICLES = collector.ROOT / "articles"
@@ -56,43 +56,6 @@ SYSTEM = (
 
 class WriteError(Exception):
     """A safe-to-display operator error (never contains provider output)."""
-
-
-class WriterModelClient(ModelClient):
-    """Use the shared transport with the writer's broader endpoint convention."""
-
-    def __init__(self):
-        names = ("NEWS_MODEL_URL", "NEWS_MODEL_API_KEY", "NEWS_MODEL")
-        values = [os.environ.get(name, "").strip() for name in names]
-        missing = [name for name, value in zip(names, values) if not value]
-        if missing:
-            raise ModelError("missing model settings: " + ", ".join(missing))
-        url, self._key, self.model = values
-        try:
-            parts = urllib.parse.urlsplit(url)
-            if (parts.scheme not in ("http", "https") or not valid_host(parts)
-                    or parts.username is not None or parts.password is not None
-                    or parts.query or parts.fragment or parts.port == 0
-                    or any(ord(c) <= 32 or ord(c) == 127 for c in url)):
-                raise ValueError
-            port = parts.port
-            host = parts.hostname.encode("idna").decode("ascii")
-            if parts.netloc.startswith("["):  # urlsplit removes IP-literal brackets
-                host = "[" + host + "]"
-            authority = host + (f":{port}" if port is not None else "")
-            url = urllib.parse.urlunsplit((parts.scheme, authority, parts.path, "", ""))
-        except (ValueError, UnicodeError):
-            raise ModelError("invalid NEWS_MODEL_URL (expected an HTTP(S) base or chat-completions endpoint)") from None
-        url = url.rstrip("/")
-        self.url = url if url.endswith("/chat/completions") else url + "/chat/completions"
-
-
-def valid_host(parts):
-    host = parts.hostname
-    if not host or any(c.isspace() or c in "\\<>\"'()%" for c in host):
-        return False
-    host.encode("idna")
-    return True
 
 
 def open_database(path):
@@ -673,7 +636,7 @@ def prepare(db, story_id, directory, config):
 
 def write(db_path, articles_dir):
     try:
-        config = WriterModelClient()
+        config = ModelClient()
     except ModelError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

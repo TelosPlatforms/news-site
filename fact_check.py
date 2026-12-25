@@ -12,7 +12,7 @@ import urllib.parse
 from pathlib import Path
 
 import writer
-from model_client import ModelError
+from model_client import InvalidModelURL, MissingModelSettings, ModelClient, ModelError
 from page_fetch import fetch_page_result, fetch_raster_result, decorative_images
 
 SYSTEM = """You are a meticulous news fact checker. The title, article and sources
@@ -649,6 +649,21 @@ def read_reviews(paths):
 
 def check(db_path, articles_dir, reviewed_sources=None):
     del articles_dir  # Existing absolute mappings always win.
+    client = None
+    missing_settings = None
+    try:
+        client = ModelClient()
+    except InvalidModelURL as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except MissingModelSettings as exc:
+        missing_settings = exc
+
+    def model_client():
+        if missing_settings is not None:
+            raise missing_settings
+        return client
+
     try:
         reviews = read_reviews(reviewed_sources or [])
         db = writer.open_database(db_path)
@@ -697,7 +712,6 @@ def check(db_path, articles_dir, reviewed_sources=None):
                                     if r not in reasons and not legacy_operational_reason(r)]
                 sources = []
                 reviewed_evidence = False
-                client = None
                 sticky = list(previous)
                 for _, url in article["sources"]:
                     article_digest = review_article_digest(article)
@@ -716,8 +730,7 @@ def check(db_path, articles_dir, reviewed_sources=None):
                         text, failure = fetch_page_result(url, strict=True)
                         if failure == "page contains visual or embedded material that requires manual review":
                             try:
-                                client = client or writer.WriterModelClient()
-                                text, failure = inspect_decorative_source(client, url, article)
+                                text, failure = inspect_decorative_source(model_client(), url, article)
                             except ModelError as exc:
                                 text, failure = None, ("page contains visual or embedded material that requires "
                                                        f"manual review; visual inspection unavailable: {exc}")
@@ -728,19 +741,19 @@ def check(db_path, articles_dir, reviewed_sources=None):
                 operational = len(sources) != len(article["sources"])
                 if len(sources) == len(article["sources"]):
                     try:
-                        client = client or writer.WriterModelClient()
-                        findings = ask_model(client, article, sources)
+                        active_client = model_client()
+                        findings = ask_model(active_client, article, sources)
                         # A separate focused audit reduces the chance that a general
                         # factual pass misses a recommendation's usage conditions.
                         if not findings:
-                            findings = ask_model(client, article, sources, RECOMMENDATION_SYSTEM)
+                            findings = ask_model(active_client, article, sources, RECOMMENDATION_SYSTEM)
                         # A separate audit must compare numerical scopes with
                         # transcribed chart values, not just accept a prose average.
                         if not findings and reviewed_evidence:
-                            findings = ask_model(client, article, sources, NUMERICAL_SYSTEM)
+                            findings = ask_model(active_client, article, sources, NUMERICAL_SYSTEM)
                         sticky.extend("Unsupported claim: " + reason for reason in findings)
                         if not findings:
-                            editorial = ask_model(client, article, sources, EDITORIAL_SYSTEM)
+                            editorial = ask_model(active_client, article, sources, EDITORIAL_SYSTEM)
                             sticky.extend("Editorial issue: " + reason for reason in editorial)
                     except ModelError as exc:
                         reasons.append(f"Fact check unavailable: {exc}")
