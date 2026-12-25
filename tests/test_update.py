@@ -147,6 +147,36 @@ class UpdateCLI(unittest.TestCase):
             "    setattr(module, name, stage)\n"
             "if os.getenv('TEST_DENY_WRITER_QUERY'): inject_query_failure(writer, 'write_result', 'pending_writes')\n"
             "if os.getenv('TEST_DENY_CHECKER_QUERY'): inject_query_failure(fact_check, 'check_result', 'article_mapping')\n"
+            "if os.getenv('TEST_SNAPSHOT_FAILURE'):\n"
+            "    original_enumerate = fact_check.enumerate_held\n"
+            "    snapshot_number = 0\n"
+            "    def enumerate_with_failure(db, **kwargs):\n"
+            "        global snapshot_number\n"
+            "        if kwargs.get('cleanup'): return original_enumerate(db, **kwargs)\n"
+            "        snapshot_number += 1\n"
+            "        selected = os.environ['TEST_SNAPSHOT_WHEN']\n"
+            "        if selected != 'both' and int(selected) != snapshot_number: return original_enumerate(db, **kwargs)\n"
+            "        if os.environ['TEST_SNAPSHOT_FAILURE'] == 'query':\n"
+            "            db.set_authorizer(lambda action, a, b, c, d: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and a == 'pending_writes' else sqlite3.SQLITE_OK)\n"
+            "            try: return original_enumerate(db, **kwargs)\n"
+            "            finally: db.set_authorizer(None)\n"
+            "        original_read = writer.read_target\n"
+            "        def read(path):\n"
+            "            if str(path) == os.environ['TEST_UNREADABLE_PATH']: raise OSError('injected read error')\n"
+            "            return original_read(path)\n"
+            "        writer.read_target = read\n"
+            "        try: return original_enumerate(db, **kwargs)\n"
+            "        finally: writer.read_target = original_read\n"
+            "    fact_check.enumerate_held = enumerate_with_failure\n"
+            "    def record_stage(module, name):\n"
+            "        original = getattr(module, name)\n"
+            "        def stage(*args, **kwargs):\n"
+            "            with open(os.environ['TEST_STAGE_LOG'], 'a') as log: log.write(name + '\\n')\n"
+            "            return original(*args, **kwargs)\n"
+            "        setattr(module, name, stage)\n"
+            "    record_stage(fact_check, 'check_result')\n"
+            "    import build\n"
+            "    record_stage(build, 'build')\n"
             "if os.getenv('TEST_FAIL_FINALIZE'):\n"
             "    original_finalize = writer.finalize\n"
             "    def finalize(db, sid):\n"
@@ -378,6 +408,82 @@ class UpdateCLI(unittest.TestCase):
         with sqlite3.connect(self.root / "data/news.db") as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM article_mapping").fetchone()[0], 4)
         self.assertTrue((self.root / "public/index.html").exists())
+
+    def test_edited_and_legacy_held_files_match_held_command(self):
+        env = {**self.env, "TEST_VISUAL_HOLD": "1"}
+        self.assertEqual(self.cli("update", env=env).returncode, 0)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            rows = db.execute("SELECT story_id, path FROM article_mapping ORDER BY story_id").fetchall()
+            db.execute("UPDATE article_checks SET verdict='published' WHERE story_id=?", (rows[0][0],))
+            db.execute("DELETE FROM article_checks WHERE story_id=?", (rows[1][0],))
+        path = Path(rows[0][1])
+        path.write_text(path.read_text().replace("The team announced", "The team recently announced"))
+        ids = fact_check.held_ids(self.root / "data/news.db")
+        listed = self.cli("held", env=env)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        paths = {line for line in listed.stdout.splitlines() if line.startswith(str(self.root))}
+        self.assertEqual(ids, {sid for sid, _ in rows})
+        self.assertEqual(paths, {path for _, path in rows})
+        result = self.cli("update", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"0 newly held; {len(paths)} outstanding holds", result.stdout)
+        after = self.cli("held", env=env)
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(paths, {line for line in after.stdout.splitlines() if line.startswith(str(self.root))})
+
+    def test_missing_pending_write_is_not_a_complete_held_total(self):
+        env = {**self.env, "TEST_VISUAL_HOLD": "1"}
+        self.assertEqual(self.cli("update", env=env).returncode, 0)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            rows = db.execute("SELECT story_id, path, creation_date FROM article_mapping ORDER BY story_id").fetchall()
+            sid, path, date = rows[1]
+            db.execute("INSERT INTO pending_writes VALUES (?, ?, ?, ?, ?, ?)",
+                       (sid, path, date, Path(path).read_bytes(), None, "[]"))
+        Path(path).unlink()
+        with self.assertRaises(writer.WriteError):
+            fact_check.held_ids(self.root / "data/news.db")
+        result = self.cli("update", env={**env, "TEST_DENY_WRITER_QUERY": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not available newly held; not available outstanding holds", result.stdout)
+        self.assertIn("error: initial held snapshot", result.stderr)
+        self.assertIn("error: final held snapshot", result.stderr)
+        listed = self.cli("held", env=env)
+        self.assertNotEqual(listed.returncode, 0)
+        self.assertIn("mapped article missing", listed.stderr)
+        self.assertEqual({line for line in listed.stdout.splitlines() if line.startswith(str(self.root))},
+                         {row[1] for row in rows if row[0] != sid})
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM article_mapping").fetchone()[0], len(rows))
+            self.assertEqual(db.execute("SELECT story_id FROM pending_writes").fetchall(), [(sid,)])
+
+    def test_real_snapshot_query_and_read_failures_do_not_report_partial_totals(self):
+        env = {**self.env, "TEST_VISUAL_HOLD": "1"}
+        self.assertEqual(self.cli("update", env=env).returncode, 0)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            rows = db.execute("SELECT story_id, path FROM article_mapping ORDER BY story_id").fetchall()
+        # A deleted never-published mapping must survive snapshots and update.
+        Path(rows[-1][1]).unlink()
+        for failure in ("query", "read"):
+            for when in ("1", "2", "both"):
+                with self.subTest(failure=failure, when=when):
+                    log = self.root / "stages.log"
+                    log.unlink(missing_ok=True)
+                    injected = {**env, "TEST_SNAPSHOT_FAILURE": failure, "TEST_SNAPSHOT_WHEN": when,
+                                "TEST_UNREADABLE_PATH": rows[1][1], "TEST_STAGE_LOG": str(log)}
+                    result = self.cli("update", env=injected)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    expected = ("not available newly held; 3 outstanding holds" if when == "1"
+                                else "not available newly held; not available outstanding holds")
+                    self.assertIn(expected, result.stdout)
+                    if when in ("1", "both"):
+                        self.assertIn("error: initial held snapshot", result.stderr)
+                    if when in ("2", "both"):
+                        self.assertIn("error: final held snapshot", result.stderr)
+                    self.assertEqual(log.read_text().splitlines(), ["check_result", "build"])
+                    self.assertTrue((self.root / "public/index.html").exists())
+                    with sqlite3.connect(self.root / "data/news.db") as db:
+                        self.assertEqual(db.execute("SELECT story_id FROM article_mapping ORDER BY story_id").fetchall(),
+                                         [(sid,) for sid, _ in rows])
 
     def test_cap_applies_to_queued_rewrites(self):
         first = self.cli("update")
