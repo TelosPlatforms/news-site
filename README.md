@@ -36,6 +36,39 @@ python3 newsroom.py update
 python3 -m http.server -d public
 ```
 
+## GitHub Pages hosting
+
+1. In the repository settings under Pages, select **GitHub Actions** as the source.
+2. Under Settings → Secrets and variables → Actions, add repository secrets
+   `NEWS_MODEL_URL`, `NEWS_MODEL_API_KEY`, and `NEWS_MODEL` using the model
+   settings below.
+
+The Update newsroom workflow runs every 15 minutes and can also be started from
+Actions with **Run workflow**. GitHub schedules are best effort and may be
+late. Runs share a non-cancelling concurrency group through deployment. The log
+contains the normal update summary, and changes to articles and the database are
+committed to main by the GitHub Actions bot with creation and update counts.
+The workflow token must be allowed to push to main; branch protection and Pages
+availability may prevent publishing. The pull request workflow runs the full suite.
+
+If any model secret is blank, hosted updates still collect and save ungrouped
+items for a later run, report zero articles written and build the existing
+eligible checked articles (an empty site on a fresh repository). Grouping,
+writing and checking are skipped. Local commands still require their usual
+model settings. Invalid settings or an unavailable configured model are errors.
+
+Hosted runs use `/tmp/newsroom` as the fixed checkout path because the database
+stores absolute article and pending-write paths. Existing state from another
+path must be explicitly migrated before hosting. The database, articles and
+article recovery files are committed together; unresolved recovery state,
+including an interrupted checker installation, is saved but blocks deployment
+until resolved. A failed or interrupted build, or a
+failed push, cannot deploy. A successful build after a checker operational
+error can still deploy its checked-only site, removing held articles; the run
+then reports failure. Each deployment uses a fresh build, including the Pages
+base URL in RSS links. Inspect warnings for skipped feeds and review published
+articles against their sources.
+
 ## Model settings
 
 `NEWS_MODEL_URL` accepts an HTTP(S) host root, any base path (such as `/v1`
@@ -106,7 +139,7 @@ Real sources with charts, embeds or other visual evidence can be held for an
 editor rather than published. Inspect the full linked pages and use the visual
 review procedure below; a few model passes do not establish factual accuracy.
 The checked site is sorted by source publication time, not necessarily event
-time. Hosted scheduling and deployment remain separate work.
+time.
 
 ## Collect
 
@@ -650,7 +683,7 @@ python3 build.py --db data/news.db --out public/index.html --site-url https://ex
 The old `--data` and `--articles-dir` build options are removed; `data/stories.json` remains
 an unused example. A build updates only local static output: deployments must
 run check before build and redeploy, including when an article is held or
-removed. `update` automates the local pipeline, not deployment.
+removed. The hosted workflow automates this deployment.
 
 The builder stages output outside the site and keeps `.news-site-manifest.json`
 to remove only its own stale article pages. An invalid manifest, unsafe symlink

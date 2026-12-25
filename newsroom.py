@@ -74,6 +74,32 @@ def newsroom_lock(path=LOCK):
             pass
 
 
+def validate_hosted_paths(db_path, articles_dir):
+    """Reject state from another checkout before any stage can change it."""
+    path = Path(db_path)
+    if not path.exists():
+        return
+    root = Path(articles_dir).resolve()
+    with sqlite3.connect(path) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("article_mapping", "pending_writes"):
+            if table in tables:
+                for (value,) in db.execute(f"SELECT path FROM {table}"):
+                    target = Path(value)
+                    if not target.is_absolute() or not target.resolve().is_relative_to(root):
+                        raise ValueError(f"incompatible hosted {table} path: {value}; migrate state first")
+
+
+def initialize_empty_group_schema(db_path):
+    # Do not open the writer here: that can invalidate checks on a policy upgrade.
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS stories (id INTEGER PRIMARY KEY, "
+                   "ready_to_write INTEGER NOT NULL DEFAULT 0 CHECK (ready_to_write IN (0, 1)), "
+                   "has_article INTEGER NOT NULL DEFAULT 0 CHECK (has_article IN (0, 1)), "
+                   "needs_update INTEGER NOT NULL DEFAULT 0 CHECK (needs_update IN (0, 1)))")
+        db.execute("CREATE INDEX IF NOT EXISTS items_story_id ON items(story_id)")
+
+
 def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_DB,
            articles_dir=writer.DEFAULT_ARTICLES, out_path=build.DEFAULT_OUT):
     """Run the stages once; always print a summary and return a process status."""
@@ -85,24 +111,41 @@ def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_
         failed = True
         print(f"error: {step}: {detail}", file=sys.stderr)
 
+    hosted = os.environ.get("NEWSROOM_HOSTED") == "1"
+    missing = hosted and any(not os.environ.get(name, "").strip() for name in
+                             ("NEWS_MODEL_URL", "NEWS_MODEL_API_KEY", "NEWS_MODEL"))
+    marker = os.environ.get("NEWSROOM_BUILD_SUCCESS") if hosted else None
+    if marker:
+        Path(marker).unlink(missing_ok=True)
     try:
-        limit = validate_settings()  # Both stages must accept the URL before collection.
+        limit = article_limit() if missing else validate_settings()
+        if hosted:
+            validate_hosted_paths(db_path, articles_dir)
         sources = collector.load_sources(sources_path)
-    except (ValueError, OSError, RecursionError, ModelError) as exc:
+    except (ValueError, OSError, RecursionError, sqlite3.Error, ModelError) as exc:
         error("settings", redact(str(exc)))
     else:
         try:
             counts[0] = collector.collect(sources, db_path).new_items
         except Exception:
             error("collect")
-        if not failed:
+        if not failed and missing:
+            try:
+                initialize_empty_group_schema(db_path)
+                counts[2] = 0
+                build.build(db_path, out_path, base=os.environ.get("NEWS_SITE_URL", build.DEFAULT_SITE))
+                if marker:
+                    Path(marker).write_text("success\n")
+            except Exception:
+                error("build", "failed; do not deploy")
+        if not failed and not missing:
             try:
                 counts[1] = grouper.group(sources, db_path).new_stories
             except ModelError as exc:
                 error("group", redact(str(exc)))
             except Exception:
                 error("group")
-        if not failed:
+        if not failed and not missing:
             try:
                 result = writer.write_result(db_path, articles_dir, limit=limit, quiet=True)
                 if result.available:
@@ -120,7 +163,9 @@ def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_
             except Exception:
                 error("check")
             try:
-                build.build(db_path, out_path)
+                build.build(db_path, out_path, base=os.environ.get("NEWS_SITE_URL", build.DEFAULT_SITE) if hosted else build.DEFAULT_SITE)
+                if marker:
+                    Path(marker).write_text("success\n")
             except Exception:
                 error("build", "failed; public/ may be stale or partially updated; do not deploy until a successful rebuild")
     values = [str(value) if value is not None else "not run" for value in counts]
@@ -212,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
                 run(args.every)
         except KeyboardInterrupt:
             print("newsroom stopped", file=sys.stderr)
-            return 0
+            return 1 if args.command == "update" else 0
         except (OSError, RuntimeError) as exc:
             print(f"error: lock: {exc}", file=sys.stderr)
             return 1
