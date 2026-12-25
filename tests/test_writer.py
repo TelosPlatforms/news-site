@@ -25,6 +25,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import collector
+import fact_check
 import grouper
 import model_client
 import writer
@@ -82,6 +83,16 @@ class ModelHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers["Content-Length"])
         request = json.loads(self.rfile.read(length))
+        if request["messages"][0]["content"] in (
+                fact_check.SYSTEM, fact_check.RECOMMENDATION_SYSTEM,
+                fact_check.NUMERICAL_SYSTEM, fact_check.EDITORIAL_SYSTEM):
+            self.server.check_requests.append((self.path, dict(self.headers), request))
+            data = json.dumps({"choices": [{"message": {"content": json.dumps(
+                {"status": "pass", "unsupported_claims": []})}}]}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if request["messages"][0]["content"] == grouper.SYSTEM_PROMPT:
             self.server.group_requests.append((self.path, dict(self.headers), request))
             if self.server.group_gate is not None:
@@ -141,6 +152,8 @@ class WriterTests(unittest.TestCase):
         (self.root / "sitecustomize.py").write_text(
             f"import sys\nsys.path.insert(0, {str(ROOT)!r})\n"
             "import writer\nwriter.fetch_page = lambda url: None\n"
+            "import fact_check\n"
+            "fact_check.fetch_page_result = lambda url, strict=False: ('Source evidence.', None)\n"
         )
         patcher = mock.patch.object(writer, "fetch_page", return_value=None)
         patcher.start()
@@ -151,6 +164,7 @@ class WriterTests(unittest.TestCase):
         self.server.requests = []
         self.server.page_requests = []
         self.server.group_requests = []
+        self.server.check_requests = []
         self.server.status = 200
         self.server.raw = None
         self.server.delay = 0
@@ -527,12 +541,91 @@ subprocess.run = route_worker
 
     def test_model_url_normalizes_host_without_changing_path_or_ipv6(self):
         for url, expected in (
+            ("  HTTP://Example.COM:08080///  ", "http://example.com:8080/chat/completions"),
+            ("https://example.com/v1?", "https://example.com/v1/chat/completions"),
+            ("https://example.com/a\u00a0b", "https://example.com/a\u00a0b/chat/completions"),
+            ("https://example.com/a/b///", "https://example.com/a/b/chat/completions"),
+            ("https://example.com/a/b/chat/completions///", "https://example.com/a/b/chat/completions"),
             ("https://BÜCHER.example:8443/custom", "https://xn--bcher-kva.example:8443/custom/chat/completions"),
             ("http://[::1]:8000/v1/chat/completions", "http://[::1]:8000/v1/chat/completions"),
             ("http://[v1.example]/v1", "http://[v1.example]/v1/chat/completions"),
         ):
             with self.subTest(url=url), mock.patch.dict(os.environ, {**self.env, "NEWS_MODEL_URL": url}):
-                self.assertEqual(writer.WriterModelClient().url, expected)
+                self.assertEqual(model_client.ModelClient().url, expected)
+
+    def test_all_commands_use_same_endpoint(self):
+        host = self.url.removesuffix("/v1")
+        for index, (suffix, endpoint) in enumerate((
+            ("", "/chat/completions"),
+            ("/", "/chat/completions"),
+            ("/v1", "/v1/chat/completions"),
+            ("/v1/", "/v1/chat/completions"),
+            ("/v1/chat/completions", "/v1/chat/completions"),
+            ("/v1/chat/completions/", "/v1/chat/completions"),
+            ("/custom/nested/", "/custom/nested/chat/completions"),
+            ("/custom/nested/chat/completions/", "/custom/nested/chat/completions"),
+        )):
+            with self.subTest(suffix=suffix):
+                db_path = self.root / f"pipeline-{index}.db"
+                articles = self.root / f"pipeline-{index}"
+                now = datetime.now(timezone.utc).isoformat()
+                with collector.open_db(db_path) as db:
+                    db.execute("INSERT INTO items(link,title,summary,source,published,collected_at) "
+                               "VALUES (?, ?, ?, ?, ?, ?)",
+                               (f"https://example.com/{index}", "Aster launches Nova",
+                                "Aster introduced Nova.", "Feed A", now, now))
+                env = {**self.env, "NEWS_MODEL_URL": host + suffix}
+                group = subprocess.run([sys.executable, str(ROOT / "newsroom.py"), "group",
+                                        "--db", str(db_path), "--sources", str(self.sources)],
+                                       env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(group.returncode, 0, group.stderr)
+                write = self.cli(env=env, db=db_path, directory=articles)
+                self.assertEqual(write.returncode, 0, write.stderr)
+                check = subprocess.run([sys.executable, str(ROOT / "newsroom.py"), "check",
+                                        "--db", str(db_path), "--articles-dir", str(articles)],
+                                       env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(check.returncode, 0, check.stderr)
+                self.assertIn("1 published", check.stdout)
+                for request in (self.server.group_requests[-1], self.server.requests[-1],
+                                *self.server.check_requests[-3:]):
+                    path, headers, body = request
+                    self.assertEqual(path, endpoint)
+                    self.assertEqual(headers["Authorization"], "Bearer " + KEY)
+                    self.assertEqual(body["model"], "fake-model")
+                self.assertEqual(len(self.server.check_requests), 3 * (index + 1))
+
+    def test_invalid_urls_fail_identically_without_mutation(self):
+        self.make_ready()
+        self.assertEqual(self.cli().returncode, 0)
+        article = self.output()
+        original_article, original_db = article.read_bytes(), self.db.read_bytes()
+        requests = (len(self.server.group_requests), len(self.server.requests), len(self.server.check_requests))
+        urls = (
+            "file:///v1", "http://", "http://user:password@example.com/v1",
+            "http://example.com:bad", "http://example.com:0", "http://example.com:65536",
+            "http://example.com/a?x=1", "http://example.com/a#frag",
+            "http://exa%mple.com", "http://exa\\mple.com", "http://exa<mple.com",
+            "http://" + "ü" * 64 + ".example", "http://example.com/a b",
+            "http://example.com/a\tb", "http://example.com/a\x7fb",
+        )
+        expected = "error: invalid NEWS_MODEL_URL (expected an HTTP(S) base or chat-completions endpoint)\n"
+        for url in urls:
+            with self.subTest(url=url):
+                env = {**self.env, "NEWS_MODEL_URL": url}
+                for command in ("group", "write", "check"):
+                    args = [sys.executable, str(ROOT / "newsroom.py"), command, "--db", str(self.db)]
+                    args += ["--sources", str(self.sources)] if command == "group" else [
+                        "--articles-dir", str(self.articles)]
+                    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 2 if command == "write" else 1)
+                    self.assertEqual(result.stderr, expected)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn(KEY, result.stderr)
+                    self.assertNotIn("password", result.stderr)
+                    self.assertEqual(self.db.read_bytes(), original_db)
+                    self.assertEqual(article.read_bytes(), original_article)
+        self.assertEqual(requests, (len(self.server.group_requests), len(self.server.requests),
+                                    len(self.server.check_requests)))
 
     def test_malformed_url_does_not_touch_grouped_database_or_output(self):
         self.group()
