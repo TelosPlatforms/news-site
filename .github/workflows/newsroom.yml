@@ -1,0 +1,103 @@
+name: Update newsroom
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+concurrency:
+  group: newsroom-pages
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: read
+    outputs:
+      deploy: ${{ steps.save.outputs.deploy }}
+      update_status: ${{ steps.update.outputs.status }}
+      sha: ${{ steps.save.outputs.sha }}
+    env:
+      NEWSROOM_HOSTED: '1'
+      NEWS_MODEL_URL: ${{ secrets.NEWS_MODEL_URL }}
+      NEWS_MODEL_API_KEY: ${{ secrets.NEWS_MODEL_API_KEY }}
+      NEWS_MODEL: ${{ secrets.NEWS_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: pages
+        uses: actions/configure-pages@v5
+      - name: Prepare fixed checkout
+        run: |
+          rm -rf /tmp/newsroom
+          cp -a "$GITHUB_WORKSPACE" /tmp/newsroom
+          rm -rf /tmp/newsroom/public
+      - name: Update
+        id: update
+        env:
+          NEWS_SITE_URL: ${{ steps.pages.outputs.base_url }}
+          NEWSROOM_BUILD_SUCCESS: ${{ runner.temp }}/newsroom-build-success
+        run: |
+          cd /tmp/newsroom
+          rm -f "$NEWSROOM_BUILD_SUCCESS"
+          set +e
+          python3 newsroom.py update
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: Save state
+        id: save
+        env:
+          NEWSROOM_BUILD_SUCCESS: ${{ runner.temp }}/newsroom-build-success
+        run: |
+          cd /tmp/newsroom
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ -d articles ] || [ -n "$(git ls-files -- articles)" ]; then git add -A -f -- articles; fi
+          for file in data/news.db data/news.db-journal data/news.db-wal data/news.db-shm; do
+            if [ -e "$file" ] || [ -n "$(git ls-files -- "$file")" ]; then git add -A -f -- "$file"; fi
+          done
+          if ! git diff --cached --quiet; then
+            counts=$(git diff --cached --name-status -- articles | awk '$2 ~ /\.md$/ {if ($1 == "A") a++; else if ($1 == "M") u++} END {printf "%d articles, %d updates", a, u}')
+            git commit -m "Newsroom: $counts"
+            git push origin HEAD:main
+          else
+            git fetch origin main
+            test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" || { echo 'main advanced; refusing stale deployment' >&2; exit 1; }
+          fi
+          test -f "$NEWSROOM_BUILD_SUCCESS" || { echo 'Build did not complete; refusing deployment' >&2; exit 1; }
+          python3 hosted_state.py
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo 'deploy=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.save.outputs.deploy == 'true'
+        with:
+          path: /tmp/newsroom/public
+  deploy:
+    needs: update
+    if: needs.update.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verify main has not advanced
+        env:
+          BUILT_SHA: ${{ needs.update.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$BUILT_SHA" || { echo 'main advanced; refusing stale deployment' >&2; exit 1; }
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Report update failure
+        if: needs.update.outputs.update_status != '0'
+        run: echo 'Update failed; the successful safe build was deployed.' >&2; exit 1

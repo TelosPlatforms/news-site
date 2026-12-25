@@ -1,5 +1,6 @@
 """Full update CLI and bounded scheduling tests using saved feeds and a fake model."""
 import json
+import fcntl
 import os
 import shutil
 import signal
@@ -164,6 +165,47 @@ class UpdateCLI(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / "newsroom.py"), *args],
                               env=env or self.env, capture_output=True, text=True, timeout=60)
 
+    def test_hosted_missing_secrets_collect_then_resume(self):
+        for name in ("NEWS_MODEL_URL", "NEWS_MODEL_API_KEY", "NEWS_MODEL"):
+            with self.subTest(name=name):
+                # Each subtest starts with a fresh database and site.
+                shutil.rmtree(self.root / "data", ignore_errors=True)
+                shutil.rmtree(self.root / "public", ignore_errors=True)
+                env = {**self.env, "NEWSROOM_HOSTED": "1", name: "   ",
+                       "NEWS_SITE_URL": "https://example.org/project/",
+                       "NEWSROOM_BUILD_SUCCESS": str(self.root / "built")}
+                first = self.cli("update", env=env)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                self.assertIn("5 new items; not run new stories; 0 articles written; not run held; not run published", first.stdout)
+                self.assertTrue((self.root / "built").exists())
+                self.assertTrue((self.root / "public/index.html").exists())
+                with sqlite3.connect(self.root / "data/news.db") as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM items WHERE story_id IS NULL").fetchone()[0], 5)
+                second = self.cli("update", env=env)
+                self.assertIn("0 new items", second.stdout)
+                resumed = self.cli("update", env={**self.env, "NEWSROOM_HOSTED": "1", "NEWS_SITE_URL": "https://example.org/project/"})
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertIn("4 articles written", resumed.stdout)
+                self.assertIn("https://example.org/project/articles/", (self.root / "public/feed.xml").read_text())
+                shutil.rmtree(self.root / "articles", ignore_errors=True)
+
+    def test_hosted_rejects_incompatible_paths_before_collection(self):
+        first = self.cli("update")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with sqlite3.connect(self.root / "data/news.db") as db:
+            db.execute("UPDATE article_mapping SET path='/other/checkout/article.md' WHERE story_id=1")
+        result = self.cli("update", env={**self.env, "NEWSROOM_HOSTED": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("incompatible hosted article_mapping path", result.stderr)
+        self.assertIn("not run new items", result.stdout)
+
+    def test_hosted_missing_secret_still_validates_limit(self):
+        env = {**self.env, "NEWSROOM_HOSTED": "1", "NEWS_MODEL": "", "NEWS_MAX_ARTICLES_PER_RUN": "0"}
+        result = self.cli("update", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NEWS_MAX_ARTICLES_PER_RUN", result.stderr)
+        self.assertFalse((self.root / "data/news.db").exists())
+
     def test_end_to_end_and_settled_update(self):
         first = self.cli("update")
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -281,6 +323,209 @@ class UpdateCLI(unittest.TestCase):
         result = self.cli("update")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0 held; 4 published", result.stdout)
+
+    def test_hosted_success_marker_after_checker_error_and_not_failed_build(self):
+        marker = self.root / "built"
+        env = {**self.env, "NEWSROOM_HOSTED": "1", "NEWSROOM_BUILD_SUCCESS": str(marker)}
+        self.assertEqual(self.cli("update", env=env).returncode, 0)
+        self.assertTrue(marker.exists())
+        no_secret = self.cli("update", env={**env, "NEWS_MODEL": ""})
+        self.assertEqual(no_secret.returncode, 0, no_secret.stderr)
+        self.assertEqual((self.root / "public/feed.xml").read_text().count("<item>"), 4)
+        (self.root / "source.txt").write_text("UNAVAILABLE")
+        result = self.cli("update", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(marker.exists())
+        self.assertNotIn("<item>", (self.root / "public/feed.xml").read_text())
+        self.assertFalse(list((self.root / "public/articles").glob("*.html")))
+        (self.root / "public/index.html").unlink()
+        (self.root / "public/index.html").mkdir()
+        result = self.cli("update", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
+
+    def test_hosted_recovery_state_blocks_deployment(self):
+        self.assertEqual(self.cli("update").returncode, 0)
+        command = [sys.executable, str(self.root / "hosted_state.py")]
+        def run():
+            return subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = self.root / "articles/.news-write-recovery.tmp.backup"
+        backup.mkdir()
+        (backup / "displaced").write_text("recovery evidence")
+        self.assertNotEqual(run().returncode, 0)
+        self.assertEqual((backup / "displaced").read_text(), "recovery evidence")
+
+    def hosted_fixture(self):
+        # Serialize access to the same absolute path used by Actions, including
+        # when the parallel suite or another suite process runs at once.
+        lock = open("/tmp/newsroom-integration-test.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.addCleanup(lock.close)
+        checkout = Path("/tmp/newsroom")
+        if checkout.exists():
+            self.skipTest("/tmp/newsroom already exists; refusing to overwrite it")
+        self.addCleanup(shutil.rmtree, checkout, True)
+        remote = self.root / "remote.git"
+        def git(*args, cwd=None, check=True):
+            return subprocess.run(["git", *map(str, args)], cwd=cwd, text=True,
+                                  capture_output=True, check=check)
+        git("init", "--bare", "--initial-branch=main", remote)
+        git("init", "--initial-branch=main", cwd=self.root)
+        git("config", "user.name", "Test", cwd=self.root)
+        git("config", "user.email", "test@example.org", cwd=self.root)
+        git("add", "*.py", "styles.css", "sources.json", cwd=self.root)
+        git("commit", "-m", "initial", cwd=self.root)
+        git("remote", "add", "origin", remote, cwd=self.root)
+        git("push", "-u", "origin", "main", cwd=self.root)
+        workflow = (ROOT / ".github/workflows/newsroom.yml").read_text()
+        def block(start, end):
+            section = workflow.split(start, 1)[1].split(end, 1)[0].split("        run: |\n", 1)[1]
+            return "\n".join(line[10:] for line in section.splitlines()
+                             if line.startswith("          ")) + "\n"
+        save = block("      - name: Save state\n", "      - uses: actions/upload-pages-artifact")
+        self.assertIn("if: steps.save.outputs.deploy == 'true'", workflow)
+        self.assertIn("if: needs.update.outputs.deploy == 'true'", workflow)
+        self.assertIn("if: needs.update.outputs.update_status != '0'", workflow)
+        verify = workflow.split("        run: test ", 1)[1].split("\n", 1)[0]
+        marker = self.root / "built"
+        output = self.root / "output"
+        env = {**self.env, "PYTHONPATH": str(self.custom) + os.pathsep + str(checkout),
+               "NEWSROOM_HOSTED": "1", "NEWS_SITE_URL": "https://example.org/project/",
+               "NEWSROOM_BUILD_SUCCESS": str(marker), "GITHUB_OUTPUT": str(output)}
+        def fresh():
+            shutil.rmtree(checkout, ignore_errors=True)
+            git("clone", remote, checkout)
+            marker.unlink(missing_ok=True)
+            output.write_text("")
+        def update():
+            return subprocess.run([sys.executable, "newsroom.py", "update"], cwd=checkout,
+                                  env=env, capture_output=True, text=True, timeout=60)
+        def save_state():
+            output.write_text("")
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", save], cwd=checkout,
+                                  env=env, capture_output=True, text=True, timeout=30)
+        def deployable():
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            if values.get("deploy") != "true":
+                return False
+            # This executes the deploy job's actual verification, in a fresh checkout.
+            deployment = self.root / "deployment"
+            shutil.rmtree(deployment, ignore_errors=True)
+            git("clone", remote, deployment)
+            return subprocess.run(["bash", "-e", "-c", "test " + verify], cwd=deployment,
+                                  env={**env, "BUILT_SHA": values["sha"]},
+                                  capture_output=True).returncode == 0
+        return checkout, remote, git, fresh, update, save_state, deployable, marker, output
+
+    def test_hosted_fresh_checkouts_preserve_state_and_deploy_hold(self):
+        checkout, remote, git, fresh, update, save, deployable, marker, output = self.hosted_fixture()
+        fresh()
+        first = update()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with sqlite3.connect(checkout / "data/news.db") as db:
+            mappings = db.execute("SELECT story_id, path FROM article_mapping ORDER BY story_id").fetchall()
+            checks = db.execute("SELECT story_id, verdict, digest FROM article_checks ORDER BY story_id").fetchall()
+            fingerprints = db.execute("SELECT * FROM article_source_fingerprints ORDER BY story_id").fetchall()
+            cursor = db.execute("SELECT cursor FROM writer_scheduler").fetchone()
+        self.assertTrue(mappings and checks and fingerprints)
+        for _, path in mappings:
+            self.assertTrue(path.startswith("/tmp/newsroom/articles/"))
+        backup = checkout / "articles/.saved.tmp.backup"
+        backup.mkdir()
+        (backup / "owner").write_text("owner")
+        (backup / "displaced").write_text("original recovery bytes")
+        saved = save()
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(deployable())
+        fresh()
+        self.assertEqual((backup / "displaced").read_text(), "original recovery bytes")
+        with sqlite3.connect(checkout / "data/news.db") as db:
+            self.assertEqual(db.execute("SELECT story_id, path FROM article_mapping ORDER BY story_id").fetchall(), mappings)
+            self.assertEqual(db.execute("SELECT story_id, verdict, digest FROM article_checks ORDER BY story_id").fetchall(), checks)
+            self.assertEqual(db.execute("SELECT * FROM article_source_fingerprints ORDER BY story_id").fetchall(), fingerprints)
+            self.assertEqual(db.execute("SELECT cursor FROM writer_scheduler").fetchone(), cursor)
+        second = update()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("0 articles written", second.stdout)
+        self.assertEqual(len(list((checkout / "articles").glob("*.md"))), len(mappings))
+        self.assertIn("https://example.org/project/articles/", (checkout / "public/feed.xml").read_text())
+        self.assertEqual(save().returncode, 0)
+        self.assertTrue(deployable())
+        (self.root / "source.txt").write_text("UNAVAILABLE")
+        held = update()
+        self.assertNotEqual(held.returncode, 0)
+        self.assertTrue(marker.exists())
+        self.assertIn("error: check", held.stderr)
+        for _, path in mappings:
+            name = Path(path).stem + ".html"
+            self.assertFalse((checkout / "public/articles" / name).exists())
+            self.assertNotIn(name, (checkout / "public/index.html").read_text())
+            self.assertNotIn(name, (checkout / "public/feed.xml").read_text())
+        saved = save()
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(deployable())
+        fresh()
+        with sqlite3.connect(checkout / "data/news.db") as db:
+            self.assertTrue(all(row[0] == "held" for row in db.execute("SELECT verdict FROM article_checks")))
+
+    def test_hosted_save_and_deploy_failure_gates(self):
+        checkout, remote, git, fresh, update, save, deployable, marker, output = self.hosted_fixture()
+        fresh()
+        self.assertEqual(update().returncode, 0)
+        # A real build error removes the marker even after a previous success.
+        (checkout / "public/index.html").unlink()
+        (checkout / "public/index.html").mkdir()
+        failed = update()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("error: build", failed.stderr)
+        self.assertFalse(marker.exists())
+        self.assertNotEqual(save().returncode, 0)
+        self.assertFalse(deployable())
+        fresh()
+        self.assertEqual(update().returncode, 0)
+        # An interruption before the marker has the same publication gate.
+        marker.unlink()
+        self.assertNotEqual(save().returncode, 0)
+        self.assertFalse(deployable())
+        fresh()
+        self.assertEqual(update().returncode, 0)
+        # The server can reject a non-forced push, even after a successful build.
+        hook = remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        (checkout / "articles/rejected.md").write_text("change")
+        self.assertNotEqual(save().returncode, 0)
+        self.assertFalse(deployable())
+        hook.unlink()
+        fresh()
+        self.assertEqual(update().returncode, 0)
+        self.assertEqual(save().returncode, 0)
+        self.assertTrue(deployable())
+        # An advancing main is caught by the no-change save gate and again
+        # by the deployment job if it advances after save.
+        other = self.root / "other"
+        git("clone", remote, other)
+        git("config", "user.name", "Other", cwd=other)
+        git("config", "user.email", "other@example.org", cwd=other)
+        (other / "advance").write_text("advance")
+        git("add", "advance", cwd=other)
+        git("commit", "-m", "advance", cwd=other)
+        git("push", "origin", "HEAD:main", cwd=other)
+        self.assertFalse(deployable())
+        self.assertNotEqual(save().returncode, 0)
+        self.assertFalse(deployable())
+        # Unresolved recovery evidence is committed but blocks publication.
+        fresh()
+        self.assertEqual(update().returncode, 0)
+        backup = checkout / "articles/.interrupted.tmp.backup"
+        backup.mkdir()
+        (backup / "displaced").write_text("recovery evidence")
+        self.assertNotEqual(save().returncode, 0)
+        self.assertFalse(deployable())
+        fresh()
+        self.assertEqual((backup / "displaced").read_text(), "recovery evidence")
 
     def test_cap_and_rotation(self):
         env = {**self.env, "NEWS_MAX_ARTICLES_PER_RUN": "2"}
