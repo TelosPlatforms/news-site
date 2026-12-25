@@ -302,7 +302,9 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(self.cli().returncode, 0)
         prompt = self.server.requests[0][1]["messages"][0]["content"]
         self.assertIn("baselines that the sources give", prompt)
-        self.assertIn("Accept accurately qualified results", prompt)
+        self.assertIn("Accept an accurately qualified result", prompt)
+        self.assertIn("as unrestricted advice", prompt)
+        self.assertIn("unambiguous adjacent antecedent", prompt)
         self.assertIn("do not supply or invent specifics", prompt)
         self.assertIn("Hold claims about gaps in the supplied", prompt)
         self.assertIn("Require explicit source evidence", prompt)
@@ -314,6 +316,8 @@ class FactCheckTests(unittest.TestCase):
         self.assertNotIn("NMR", prompt)
         self.assertIn("not enough", self.server.requests[1][1]["messages"][0]["content"])
         self.assertIn("surrounding context", self.server.requests[1][1]["messages"][0]["content"])
+        self.assertIn("unambiguous adjacent antecedent", self.server.requests[1][1]["messages"][0]["content"])
+        self.assertIn("ambiguous antecedents", self.server.requests[1][1]["messages"][0]["content"])
 
     def test_review_records_for_same_source_can_cover_different_drafts(self):
         paths = []
@@ -402,14 +406,9 @@ class FactCheckTests(unittest.TestCase):
     def test_recommendation_audit_handles_explicit_when_clause(self):
         self.make("Matching simulated spectra with measured data can rank structures. "
                   "Simulated spectra guide a follow-up for remaining close isomers. " + "fact " * 180)
-        self.server.answers = [
-            {"status": "pass", "unsupported_claims": []},
-            {"status": "fail", "unsupported_claims": [
-                "The follow-up is not connected to isomers unresolved after matching measured spectra."]},
-        ]
         self.assertEqual(self.cli().returncode, 0)
-        self.assertIn("not connected", self.cli("held").stdout)
-        self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
+        self.assertIn("status: published", self.path.read_text())
+        self.assertEqual(build.build(self.db, self.root / "page.html"), 1)
         self.path.write_text(self.path.read_text().replace(
             "Simulated spectra guide a follow-up for remaining close isomers.",
             "When matching simulated spectra with measured 1D proton and carbon-13 data leaves "
@@ -422,6 +421,72 @@ class FactCheckTests(unittest.TestCase):
         self.make("The remaining options are available to readers. " + "fact " * 190)
         self.assertEqual(self.cli().returncode, 0)
         self.assertIn("status: published", self.path.read_text())
+
+    def test_contextual_cases_reach_audits_and_hold_specific_findings(self):
+        # Canned answers verify routing and publication gates, not model semantics.
+        cases = [
+            ("general summary", "Matching simulated and measured spectra can narrow candidates. "
+             "For those that remain, use a focused follow-up.", None, ""),
+            ("named inputs", "Matching simulated and measured proton and carbon data can narrow candidates. "
+             "For those that remain, use a focused follow-up.", None, ""),
+            ("explicit antecedent", "When matching leaves candidates unresolved, use a focused follow-up.",
+             None, ""),
+            ("unlinked prerequisite", "Simulations guide a follow-up for remaining candidates.",
+             1, "The follow-up lacks the required prior matching."),
+            ("ambiguous antecedent", "Matching and a separate screen narrow candidates. "
+             "For those remaining, use a follow-up.", 1, "It is unclear which process left the candidates."),
+            ("test setting", "Matching was used in the test. Use a follow-up for all candidates.",
+             1, "Test settings do not limit the unrestricted follow-up."),
+            ("unrestricted advice", "Use a follow-up for every candidate.",
+             1, "The advice omits the prior filter."),
+            ("unsupported universal", "Matching always identifies every exact structure.",
+             0, "The source does not support a universal exact result."),
+        ]
+        passed = {"status": "pass", "unsupported_claims": []}
+        for reviewed in (False, True):
+            for name, passage, failing_audit, reason in cases:
+                with self.subTest(reviewed=reviewed, case=name):
+                    self.make(passage + " " + "fact " * 190)
+                    self.server.requests.clear()
+                    self.server.answers = [passed] * (4 if reviewed else 3)
+                    if failing_audit is not None:
+                        self.server.answers[failing_audit] = {"status": "fail", "unsupported_claims": [reason]}
+                    review_paths = []
+                    if reviewed:
+                        review = self.root / "context-review.json"
+                        review.write_text(json.dumps({
+                            "url": self.url, "digest": "a" * 64, "text": "Complete source evidence.",
+                            "visual": True, "visuals": [], "reviewed": True,
+                            "notes": "Visual evidence.", "article_digest": fact_check.review_article_digest(
+                                fact_check.parse(self.path.read_bytes())),
+                        }))
+                        review_paths = [str(review)]
+                    with mock.patch.dict(os.environ, self.env), \
+                         mock.patch.object(fact_check, "fetch_page_result",
+                                           return_value=("Complete source evidence.", None)), \
+                         mock.patch.object(fact_check, "source_fingerprints", return_value=[
+                             (self.url, "a" * 64, "Complete source evidence.")]):
+                        self.assertEqual(fact_check.check(self.db, self.root, review_paths), 0)
+                    requests = self.server.requests
+                    self.assertEqual(requests[0][1]["messages"][0]["content"], fact_check.SYSTEM)
+                    self.assertIn(passage, requests[0][1]["messages"][1]["content"])
+                    self.assertIn("Complete source evidence.", requests[0][1]["messages"][1]["content"])
+                    if failing_audit != 0:
+                        self.assertEqual(requests[1][1]["messages"][0]["content"], fact_check.RECOMMENDATION_SYSTEM)
+                        self.assertIn(passage, requests[1][1]["messages"][1]["content"])
+                        self.assertIn("Complete source evidence.", requests[1][1]["messages"][1]["content"])
+                    if failing_audit is None:
+                        expected = [fact_check.SYSTEM, fact_check.RECOMMENDATION_SYSTEM]
+                        if reviewed:
+                            expected.append(fact_check.NUMERICAL_SYSTEM)
+                        expected.append(fact_check.EDITORIAL_SYSTEM)
+                        self.assertEqual([r[1]["messages"][0]["content"] for r in requests], expected)
+                        self.assertIn("status: published", self.path.read_text())
+                        self.assertEqual(build.build(self.db, self.root / "page.html"), 1)
+                    else:
+                        self.assertIn(reason, self.path.read_text())
+                        self.assertIn("status: held", self.path.read_text())
+                        self.assertEqual(build.build(self.db, self.root / "page.html"), 0)
 
     def test_reviewed_nmr_when_clause_passes_all_four_audits(self):
         self.make("When matching simulated spectra with measured 1D proton and carbon-13 data "

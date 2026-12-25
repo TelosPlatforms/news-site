@@ -489,7 +489,9 @@ matching steps that determine which candidates a follow-up applies to. It
 requires those conditions to be connected to the recommendation, not merely
 mentioned as test settings or implied by a shared subject. The audit identifies
 the source condition and the passage connecting it to the advice, holding a
-missing or unclear connection without requiring a particular wording. An
+missing or unclear connection without requiring a particular wording. Ordinary
+ellipsis and an unambiguous adjacent antecedent can connect a follow-up to a
+previous filter; an ambiguous antecedent or unrestricted advice cannot. An
 unavailable or invalid second response holds the article; a focused pass is
 still probabilistic, not a substitute for an editor. When a reviewed source is
 used, a third, independent numerical audit compares the draft's numerical scope,
@@ -506,8 +508,9 @@ therefore use three model calls, or four with a reviewed source, plus one visual
 inspection call per eligible image-bearing source. The checker also asks
 the model to identify missing material comparisons, test inputs, constraints,
 limitations or baselines that the sources provide. It accepts accurately
-qualified results at the source's level of detail and must not invent specifics
-or require details the sources do not give. It considers clear context without
+qualified summaries and possible uses without treating them as unrestricted
+advice or demanding every specific input when the abstraction is not misleading.
+It must not invent specifics or require details the sources do not give. It considers clear context without
 requiring an explicit restatement, but still checks that recommendations retain
 their conditions. It distinguishes an average from a maximum and does not
 require every source detail or infer exclusivity.
@@ -550,7 +553,8 @@ within words and identifiers such as `pg_stat_io` are treated as literal text.
 
 The checker writes `status: published` on pass, or `status: held` and
 `held_reasons` on failure. `held` lists each path and its reasons. Correct the
-file and run `check` again; passing clears the reasons. A deleted held file that
+file and run `check` again; a passing check clears reasons subject to the
+sticky-hold rule below. A deleted held file that
 has **never** been published is unmapped by `held`, and the next `group`
 recomputes readiness for its story. A missing previously published file,
 including a held update, is an error and must be restored. Legacy files already
@@ -585,12 +589,60 @@ backup and rechecking; the invalidated digest cannot authorize publication.
 Do not edit while checking or writing. External editors cannot be locked out
 portably. Keep the database, mapped files and backup directories together.
 
-For a live evaluation, configure a real model and run collect, group, write and
-check on a temporary database and article directory. Read the resulting article
-and linked source pages, including limits and baselines; deliberately introduce
-an unsupported claim into a draft and check that it is named. A few successful
-trials do not establish model accuracy. Review no-padding and mobile rendering
-by hand.
+### Live checker verification
+
+Configure the [model settings](#model-settings). The opt-in probe strictly
+fetches the Google Research NMR page and sends four short passages to the
+relevant audit: a qualified comparison, an adjacent follow-up, unrestricted
+follow-up advice and a universal exact-match claim. Each passage follows the same
+source-supported, dated news opening, so the article audit has timing and benchmark
+context rather than treating a fragment as the lead. It prints expected and actual
+results and findings; a mismatch, unavailable source or model error exits
+nonzero. This is not a complete article check, editorial review or approval:
+
+```sh
+python3 tests/live_fact_check.py probe
+```
+
+For complete-draft checks, choose a **new** temporary directory (the command
+refuses to overwrite one). This creates three independent databases with
+absolute draft mappings: `general`, `named` and `unsupported`. The first two
+are alternative NMR drafts whose opening dates Google's report, not the
+underlying experiment; the last deliberately misstates IANA's advice.
+
+```sh
+CHECK_DIR=/tmp/my-fact-check-run
+python3 tests/live_fact_check.py prepare --dir "$CHECK_DIR"
+NMR_URL='https://research.google/blog/transforming-raw-nmr-spectra-into-precise-molecular-structures/'
+for case in general named; do
+  python3 newsroom.py source-snapshot "$NMR_URL" --article "$CHECK_DIR/$case/draft.md" --out "$CHECK_DIR/$case/review.json"
+done
+```
+
+For **each** NMR draft, read the complete linked source and every visual,
+compare all claims, limits and the baseline with that draft, and transcribe
+material visual evidence into its own review's `notes`. Set `reviewed` to
+`true` only if the extract, notes and draft are accurate and all visuals are
+readable. If a draft or source changes, capture a new snapshot and review it;
+do not approve a negative example or an unreadable visual. Approval alone does
+not publish. After review, run:
+
+```sh
+for case in general named; do
+  python3 newsroom.py check --db "$CHECK_DIR/$case/news.db" --articles-dir "$CHECK_DIR/$case" --reviewed-source "$CHECK_DIR/$case/review.json"
+  python3 newsroom.py held --db "$CHECK_DIR/$case/news.db" --articles-dir "$CHECK_DIR/$case"
+  python3 build.py --db "$CHECK_DIR/$case/news.db" --out "$CHECK_DIR/$case/public/index.html"
+done
+python3 newsroom.py check --db "$CHECK_DIR/unsupported/news.db" --articles-dir "$CHECK_DIR/unsupported"
+python3 newsroom.py held --db "$CHECK_DIR/unsupported/news.db" --articles-dir "$CHECK_DIR/unsupported"
+```
+
+Inspect the published text and source, and require a hold reason identifying
+the unsupported production-use advice in the IANA draft. Do not pad or publish
+it. Substantive holds
+are sticky on unchanged files, so review and edit or explicitly reset to draft
+before rechecking. A few live trials do not establish model accuracy, and
+unavailability, refusal or a spending-limit error is not a pass.
 
 ## Build
 
