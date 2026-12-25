@@ -500,7 +500,11 @@ while allowing distinct substantive facts, limits and context. It also checks
 that a reported change includes the relevant source-provided prior state, even
 for qualitative changes and short briefs. When a measured
 result is the news, it also checks that the opening gives the main result and its
-source-provided baseline before explaining the mechanics. This too is a
+source-provided baseline before explaining the mechanics. For drafts under 200
+words it also checks that the first sentence identifies the event and actor, and
+that the central news, material qualifications, limits or doubts, and earlier
+values or baselines supplied by the sources are present. It names material
+omissions without demanding every detail or inventing facts. This too is a
 probabilistic judgment and can need editorial correction. Successful checks
 therefore use three model calls, or four with a reviewed source, plus one visual
 inspection call per eligible image-bearing source. The checker also asks
@@ -527,7 +531,8 @@ Future prompt-only changes do not automatically recheck unchanged publications;
 edit them or reset them to draft and recheck if review finds a missing condition.
 
 The body, including the final Sources section but excluding front matter,
-must contain news text and at most 500 words. The count replaces ordinary Markdown
+may contain at most 500 words and must have visible article text before Sources.
+There is no minimum word count. The count replaces ordinary Markdown
 links with their labels and counts whitespace-separated tokens, so heading and
 list markers count too. Direct straight or curly single/double quotations and
 contiguous block quotations may contain at most 30 words by the same convention;
@@ -563,7 +568,9 @@ substantive model failure, the checker retains those reasons while the held file
 matches its last checked bytes, even if a later model verdict passes. Transient
 source and model errors can clear on retry. Typed model findings are stored
 separately against the held-file digest, rather than classifying retryability
-from the displayed error message. If an editor decides a substantive
+from the displayed error message. An unchanged earlier hold solely for being
+under 200 words can be rechecked; sources are fetched and audited again. Separate
+substantive findings remain on hold. If an editor decides a substantive
 reason was mistaken or the source has changed, they can review and edit the
 article, or explicitly reset it to `status: draft` and remove `held_reasons`,
 then check again. A model pass is still not a substitute for editorial review.
