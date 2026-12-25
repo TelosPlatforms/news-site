@@ -88,6 +88,95 @@ class Other(unittest.TestCase):
                      "test_still_runs", "Ran 4 tests:", "skipped=1", "FAILED"):
             self.assertIn(text, result.stdout)
 
+    def test_scenario_output_and_failure_types(self):
+        self.put("test_scenarios.py", """
+import sys, unittest
+class Scenarios(unittest.TestCase):
+    def test_pass(self):
+        print('passing stdout')
+        print('passing stderr', file=sys.stderr)
+    def test_fail(self):
+        print('failure stdout')
+        print('failure stderr', file=sys.stderr)
+        self.fail('assertion detail')
+    def test_error(self):
+        print('error stdout')
+        print('error stderr', file=sys.stderr)
+        raise ValueError('exception detail')
+    def test_subtest(self):
+        with self.subTest(part=1):
+            print('subtest stdout')
+            print('subtest stderr', file=sys.stderr)
+            self.fail('subtest detail')
+    def test_skip(self):
+        print('skip output')
+        self.skipTest('skip reason')
+    @unittest.expectedFailure
+    def test_expected(self):
+        print('expected output')
+        self.fail('expected detail')
+    @unittest.expectedFailure
+    def test_unexpected(self):
+        print('unexpected stdout')
+        print('unexpected stderr', file=sys.stderr)
+""")
+        result = self.invoke_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for message in ('passing stdout', 'passing stderr', 'skip output', 'expected output'):
+            self.assertNotIn(message, result.stdout)
+        for message in ('failure stdout', 'failure stderr', 'assertion detail',
+                        'error stdout', 'error stderr', 'exception detail',
+                        'subtest stdout', 'subtest stderr', 'subtest detail',
+                        'unexpected stdout', 'unexpected stderr', 'Unexpected success',
+                        'Traceback', 'skipped=1', 'expected failures=1', 'unexpected successes=1'):
+            self.assertIn(message, result.stdout)
+
+    def test_fixture_output_and_inherited_child_output(self):
+        self.put("test_fixture.py", """
+import sys, unittest
+def setUpModule():
+    print('module stdout')
+    print('module stderr', file=sys.stderr)
+    raise RuntimeError('module failure')
+class Case(unittest.TestCase):
+    def test_case(self): pass
+""")
+        self.put("test_child.py", """
+import subprocess, sys, unittest
+class Child(unittest.TestCase):
+    def test_child(self):
+        subprocess.run([sys.executable, '-c', "print('child diagnostic')"], check=True)
+""")
+        result = self.invoke_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for message in ('setUpModule', 'module stdout', 'module stderr', 'module failure',
+                        'Unmanaged scenario output', 'child diagnostic'):
+            self.assertIn(message, result.stdout)
+
+    def test_class_fixture_failure_and_teardown_output(self):
+        self.put("test_fixtures.py", """
+import sys, unittest
+class Broken(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        print('class stdout')
+        print('class stderr', file=sys.stderr)
+        raise RuntimeError('class failure')
+    def test_case(self): pass
+class Teardown(unittest.TestCase):
+    def test_case(self): pass
+    @classmethod
+    def tearDownClass(cls):
+        print('teardown stdout')
+        print('teardown stderr', file=sys.stderr)
+        raise RuntimeError('teardown failure')
+""")
+        result = self.invoke_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for message in ('setUpClass', 'class stdout', 'class stderr', 'class failure',
+                        'tearDownClass', 'teardown stdout', 'teardown stderr', 'teardown failure'):
+            self.assertIn(message, result.stdout)
+
     def test_empty_discovery_fails(self):
         result = self.invoke_suite()
         self.assertNotEqual(result.returncode, 0)
@@ -99,13 +188,18 @@ class Other(unittest.TestCase):
 import unittest
 class Skipped(unittest.TestCase):
     @classmethod
-    def setUpClass(cls): raise unittest.SkipTest('class unavailable')
+    def setUpClass(cls):
+        print('class skip output')
+        raise unittest.SkipTest('class unavailable')
     def test_one(self): pass
     def test_two(self): pass
 """)
         self.put("test_module_skip.py", """
 import unittest
-def setUpModule(): raise unittest.SkipTest('module unavailable')
+def setUpModule():
+    import sys
+    print('module skip output', file=sys.stderr)
+    raise unittest.SkipTest('module unavailable')
 class Skipped(unittest.TestCase):
     def test_one(self): pass
 """)
@@ -120,6 +214,8 @@ class Passing(unittest.TestCase):
         self.assertIn("module unavailable", result.stdout)
         self.assertIn("Ran 1 tests: failures=0, errors=0, skipped=2", result.stdout)
         self.assertNotIn("test IDs differ", result.stdout)
+        self.assertNotIn("class skip output", result.stdout)
+        self.assertNotIn("module skip output", result.stdout)
 
     def test_test_directory_precedes_repository_root_on_import(self):
         (self.root / "test_collision.py").write_text("raise RuntimeError('wrong module')\n")
@@ -139,7 +235,11 @@ class Correct(unittest.TestCase):
                 self.put("test_crash.py", f"""
 import os, unittest
 class Crash(unittest.TestCase):
-    def test_crash(self): os._exit({code})
+    def test_crash(self):
+        import sys
+        print('last crash stdout')
+        print('last crash stderr', file=sys.stderr)
+        os._exit({code})
 """)
                 self.put("test_other.py", """
 import unittest
@@ -149,6 +249,9 @@ class Other(unittest.TestCase):
                 result = self.invoke_suite()
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("missing or invalid worker result", result.stdout)
+                self.assertIn("Scenario output saved before worker ended", result.stdout)
+                self.assertIn("last crash stdout", result.stdout)
+                self.assertIn("last crash stderr", result.stdout)
                 self.assertIn("test_still_runs", result.stdout)
                 self.assertIn("Overall test IDs differ", result.stdout)
                 if code:

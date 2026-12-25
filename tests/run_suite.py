@@ -3,6 +3,7 @@
 import concurrent.futures
 from collections import Counter
 import json
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -130,10 +131,37 @@ def discover():
     return [(part, loader.sources[id(part)]) for part in suite], loader.errors
 
 
+class JournalBuffer(io.StringIO):
+    """Keep unittest's per-scope buffer, and flush a crash journal on every write."""
+
+    def __init__(self, journal, stream):
+        super().__init__()
+        self.journal = journal
+        self.stream = stream
+
+    def write(self, text):
+        if text:
+            self.journal.write(f"[{self.stream}] {text}")
+            self.journal.flush()
+        return super().write(text)
+
+
 class RecordingResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ids = []
+
+    def _restoreStdout(self):
+        # Tracebacks already contain buffered output; avoid mirroring it to the
+        # unmanaged file, where it would be reported a second time.
+        self._mirrorOutput = False
+        super()._restoreStdout()
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        for name, buffer in (("stdout", self._stdout_buffer), ("stderr", self._stderr_buffer)):
+            if buffer and buffer.getvalue():
+                self.stream.writeln(f"Unexpected success {test}: captured {name}:\n{buffer.getvalue()}")
 
     def startTest(self, test):
         self.ids.append(test.id())
@@ -141,11 +169,26 @@ class RecordingResult(unittest.TextTestResult):
 
 
 def run_worker(index, result_path):
+    # Preserve a private report stream while file descriptors 1 and 2 capture
+    # native writes and child processes that inherit them.
+    report = os.fdopen(os.dup(2), "w", buffering=1, encoding="utf-8", errors="replace")
+    raw_path = result_path + ".unmanaged"
+    raw = open(raw_path, "w", encoding="utf-8", buffering=1)
+    os.dup2(raw.fileno(), 1)
+    os.dup2(raw.fileno(), 2)
+    journal = open(result_path + ".journal", "w", encoding="utf-8", buffering=1)
     suites, _ = discover()
     suite = suites[index][0]
     tests = [(test.id(), test.__class__.__module__, unittest.util.strclass(test.__class__))
              for test in iter_tests(suite)]
-    result = unittest.TextTestRunner(verbosity=2, resultclass=RecordingResult).run(suite)
+    class WorkerResult(RecordingResult):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._stdout_buffer = JournalBuffer(journal, "stdout")
+            self._stderr_buffer = JournalBuffer(journal, "stderr")
+
+    result = unittest.TextTestRunner(stream=report, verbosity=2, buffer=True,
+                                     resultclass=WorkerResult).run(suite)
     # unittest reports one skip for a skipped class/module fixture, without
     # starting its individual tests. Account for those IDs without counting
     # them as tests actually run.
@@ -225,6 +268,16 @@ def main():
                 except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                     result = None
                     problem = f"missing or invalid worker result: {exc}"
+                raw_path = Path(str(path) + ".unmanaged")
+                journal_path = Path(str(path) + ".journal")
+                if raw_path.exists():
+                    raw_output = raw_path.read_text(errors="replace")
+                    if raw_output:
+                        output += "\nUnmanaged scenario output (including inherited child output):\n" + raw_output + "\n"
+                if result is None and journal_path.exists():
+                    journal_output = journal_path.read_text(errors="replace")
+                    if journal_output:
+                        output += "\nScenario output saved before worker ended:\n" + journal_output + "\n"
                 if process.returncode != 0:
                     problem += f" worker exit code {process.returncode}"
                 if result is not None:
