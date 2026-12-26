@@ -1,8 +1,10 @@
 """Run unittest discovery in parallel, one discovered file/package per worker."""
 
 import concurrent.futures
+import contextlib
 from collections import Counter
 import json
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -130,10 +132,64 @@ def discover():
     return [(part, loader.sources[id(part)]) for part in suite], loader.errors
 
 
+class JournalBuffer(io.StringIO):
+    """Keep unittest's per-scope buffer, and flush a crash journal on every write."""
+
+    def __init__(self, journal, stream):
+        super().__init__()
+        self.journal = journal
+        self.stream = stream
+
+    def write(self, text):
+        if text:
+            self.journal.write(f"[{self.stream}] {text}")
+            self.journal.flush()
+        return super().write(text)
+
+
 class RecordingResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ids = []
+
+    def _setupStdout(self):
+        self.failed_scope = []
+        super()._setupStdout()
+
+    def _exc_info_to_string(self, err, test):
+        # Attach the complete scope at restore time, after teardown and cleanup.
+        buffering = self.buffer
+        self.buffer = False
+        try:
+            return super()._exc_info_to_string(err, test)
+        finally:
+            self.buffer = buffering
+
+    def addFailure(self, test, err):
+        self.failed_scope.append(str(test))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.failed_scope.append(str(test))
+        super().addError(test, err)
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self.failed_scope.append(str(subtest))
+        super().addSubTest(test, subtest, err)
+
+    def addUnexpectedSuccess(self, test):
+        self.failed_scope.append(str(test))
+        super().addUnexpectedSuccess(test)
+
+    def _restoreStdout(self):
+        if self.buffer and self.failed_scope:
+            for name, buffer in (("stdout", self._stdout_buffer), ("stderr", self._stderr_buffer)):
+                if buffer and buffer.getvalue():
+                    self.stream.writeln(f"Captured {name} for {', '.join(self.failed_scope)}:\n{buffer.getvalue()}")
+            self.stream.flush()
+        self._mirrorOutput = False
+        super()._restoreStdout()
 
     def startTest(self, test):
         self.ids.append(test.id())
@@ -141,11 +197,26 @@ class RecordingResult(unittest.TextTestResult):
 
 
 def run_worker(index, result_path):
+    # Preserve a private report stream while file descriptors 1 and 2 capture
+    # native writes and child processes that inherit them.
+    report = os.fdopen(os.dup(2), "w", buffering=1, encoding="utf-8", errors="replace")
+    raw_path = result_path + ".unmanaged"
+    raw = open(raw_path, "w", encoding="utf-8", buffering=1)
+    os.dup2(raw.fileno(), 1)
+    os.dup2(raw.fileno(), 2)
+    journal = open(result_path + ".journal", "w", encoding="utf-8", buffering=1)
     suites, _ = discover()
     suite = suites[index][0]
     tests = [(test.id(), test.__class__.__module__, unittest.util.strclass(test.__class__))
              for test in iter_tests(suite)]
-    result = unittest.TextTestRunner(verbosity=2, resultclass=RecordingResult).run(suite)
+    class WorkerResult(RecordingResult):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._stdout_buffer = JournalBuffer(journal, "stdout")
+            self._stderr_buffer = JournalBuffer(journal, "stderr")
+
+    result = unittest.TextTestRunner(stream=report, verbosity=2, buffer=True,
+                                     resultclass=WorkerResult).run(suite)
     # unittest reports one skip for a skipped class/module fixture, without
     # starting its individual tests. Account for those IDs without counting
     # them as tests actually run.
@@ -187,14 +258,39 @@ def read_result(path):
     return data
 
 
-def main():
+@contextlib.contextmanager
+def capture_discovery(output):
+    """Capture Python and inherited descriptor output during coordinator discovery."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(1), os.dup(2)]
     try:
-        suites, discovery_errors = discover()
-        jobs = [(index, name, list(test_ids(suite))) for index, (suite, name) in enumerate(suites)]
-    except Exception:
-        traceback.print_exc()
-        print("Discovery failed.", flush=True)
-        return 1
+        os.dup2(output.fileno(), 1)
+        os.dup2(output.fileno(), 2)
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            yield
+    finally:
+        output.flush()
+        for fd, original in zip((1, 2), saved):
+            os.dup2(original, fd)
+            os.close(original)
+
+
+def main():
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as discovery_output:
+        try:
+            with capture_discovery(discovery_output):
+                suites, discovery_errors = discover()
+                jobs = [(index, name, list(test_ids(suite))) for index, (suite, name) in enumerate(suites)]
+        except Exception:
+            traceback.print_exc()
+            print("Discovery failed.", flush=True)
+            return 1
+        finally:
+            discovery_output.seek(0)
+            captured = discovery_output.read()
+            if captured:
+                print("Coordinator discovery output (scenario diagnostics):\n" + captured, flush=True)
     failed = bool(discovery_errors)
     if discovery_errors:
         print("Discovery errors:\n" + "\n".join(discovery_errors), flush=True)
@@ -214,17 +310,32 @@ def main():
             with lock:
                 print(f"START {name} (discovery unit {index})", flush=True)
             try:
-                process = subprocess.run(
+                process = subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), "--worker", str(index), str(path)],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                 )
-                output = process.stdout
+                with process.stdout:
+                    for line in process.stdout:
+                        with lock:
+                            print(f"[{name}] {line}", end="", flush=True)
+                process.wait()
+                output = ""
                 try:
                     result = read_result(path)
                     problem = ""
                 except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                     result = None
                     problem = f"missing or invalid worker result: {exc}"
+                raw_path = Path(str(path) + ".unmanaged")
+                journal_path = Path(str(path) + ".journal")
+                if raw_path.exists():
+                    raw_output = raw_path.read_text(errors="replace")
+                    if raw_output:
+                        output += "\nUnmanaged scenario output (including inherited child output):\n" + raw_output + "\n"
+                if result is None and journal_path.exists():
+                    journal_output = journal_path.read_text(errors="replace")
+                    if journal_output:
+                        output += "\nScenario output saved before worker ended:\n" + journal_output + "\n"
                 if process.returncode != 0:
                     problem += f" worker exit code {process.returncode}"
                 if result is not None:
