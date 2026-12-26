@@ -77,7 +77,7 @@ def newsroom_lock(path=LOCK):
 def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_DB,
            articles_dir=writer.DEFAULT_ARTICLES, out_path=build.DEFAULT_OUT):
     """Run the stages once; always print a summary and return a process status."""
-    counts = [None] * 5
+    counts = [None] * 6
     failed = False
 
     def error(step, detail="failed"):
@@ -103,6 +103,11 @@ def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_
             except Exception:
                 error("group")
         if not failed:
+            initial = None
+            try:
+                initial = fact_check.held_ids(db_path)
+            except Exception:
+                error("initial held snapshot")
             try:
                 result = writer.write_result(db_path, articles_dir, limit=limit, quiet=True)
                 if result.available:
@@ -114,18 +119,26 @@ def update(*, sources_path=collector.DEFAULT_SOURCES, db_path=collector.DEFAULT_
             try:
                 result = fact_check.check_result(db_path, articles_dir, automatic=True, quiet=True)
                 if result.available:
-                    counts[3], counts[4] = result.held, result.published
+                    counts[5] = result.published
                 if result.failed:
                     error("check")
             except Exception:
                 error("check")
+            try:
+                final = fact_check.held_ids(db_path)
+                counts[4] = len(final)
+                counts[3] = len(final - initial) if initial is not None else "not available"
+            except Exception:
+                error("final held snapshot")
+                counts[3] = counts[4] = "not available"
             try:
                 build.build(db_path, out_path)
             except Exception:
                 error("build", "failed; public/ may be stale or partially updated; do not deploy until a successful rebuild")
     values = [str(value) if value is not None else "not run" for value in counts]
     print(f"update: {values[0]} new items; {values[1]} new stories; "
-          f"{values[2]} articles written; {values[3]} held; {values[4]} published", flush=True)
+          f"{values[2]} articles written; {values[3]} newly held; "
+          f"{values[4]} outstanding holds; {values[5]} published", flush=True)
     return int(failed)
 
 
