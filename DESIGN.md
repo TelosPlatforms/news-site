@@ -62,7 +62,9 @@ balance across lines and paragraphs use pretty wrapping where supported.
 Individual article pages use a centered 60ch reading frame. The homepage uses a
 wider 110ch frame, with a prominent lead and secondary stories in adjacent
 columns when there is room; a single story keeps the 60ch measure. Prose remains
-capped at 60ch. Below 900px the homepage stacks in reading order, lead first.
+capped at 60ch. An empty homepage shares the centered 60ch reading frame,
+including the same responsive gutters. Below 900px the homepage stacks in
+reading order, lead first.
 At 480px and below pages have 16px side padding and reduced story spacing;
 otherwise they have 24px gutters. Long titles and URLs wrap rather than widening
 the page.

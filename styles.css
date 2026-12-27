@@ -28,6 +28,7 @@ main {
 }
 
 .home { width: min(100% - 3rem, 110ch); }
+.home.home-empty { width: min(100% - 3rem, 60ch); }
 .front-stories > * { min-width: 0; }
 .front-stories .story { max-width: 60ch; }
 .lead .story h2 { font-weight: 800; }
@@ -110,6 +111,7 @@ a:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
 
 @media (max-width: 480px) {
   main, .home { width: calc(100% - 2rem); }
+  .home.home-empty { width: min(100% - 2rem, 60ch); }
   .masthead { padding-top: 1.25rem; }
   .story { padding: 1.5rem 0 2rem; }
   .story h1, .story h2 { font-size: 1.5rem; }
