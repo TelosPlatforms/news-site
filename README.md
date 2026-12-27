@@ -731,7 +731,8 @@ them in the same order on narrow screens. Each headline links to its individual
 page. Articles and
 source lists are rendered with escaped text and validated links, one per mapped story,
 newest valid source publication time first (story ID breaks ties). If none are
-eligible, the page shows an empty state. The index includes every eligible
+eligible, the masthead and empty message share a centered 60ch reading frame,
+with 16px side gutters on phones. The index includes every eligible
 article; the feed includes the newest 30, and every eligible article has its
 own page. It prints `wrote N published articles to …` and
 exits 0 on success; database or output errors exit 1.

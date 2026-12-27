@@ -442,7 +442,7 @@ def index_page(articles, stylesheet):
     else:
         contents = '<p class="empty">No checked articles yet.</p>'
     return shell("News", '<header class="masthead"><h1>News</h1></header>' + contents,
-                 stylesheet, main_class="home")
+                 stylesheet, main_class="home" if entries else "home home-empty")
 
 
 def feed(articles, base):

@@ -63,15 +63,17 @@ class BuildTests(unittest.TestCase):
 
     def test_homepage_groups_lead_and_secondary_without_changing_article_pages(self):
         empty = self.page()
-        self.assertIn('<main class="home">', empty)
+        self.assertIn('<main class="home home-empty">', empty)
         self.assertNotIn('class="front-stories"', empty)
         self.add(3, "Undated", "invalid")
         one = self.page()
+        self.assertIn('<main class="home">', one)
         self.assertIn('<div class="front-stories"><div class="lead"><article id="story-3"', one)
         self.assertNotIn('class="secondary"', one)
         self.add(2, "Same time second", "2026-01-01T00:00:00Z")
         self.add(1, "Same time first", "2026-01-01T00:00:00Z")
         page = self.page()
+        self.assertIn('<main class="home">', page)
         self.assertIn('<div class="front-stories"><div class="lead"><article id="story-1"', page)
         self.assertIn('<div class="secondary"><article id="story-2"', page)
         self.assertLess(page.index("Same time first"), page.index("Same time second"))
@@ -81,6 +83,22 @@ class BuildTests(unittest.TestCase):
         self.assertIn('<body><main>', article)
         self.assertNotIn('<main class="home">', article)
         self.assertIn("width: min(100% - 3rem, 60ch)", build.STYLESHEET.read_text())
+
+    def test_held_only_homepage_becomes_populated_after_check(self):
+        self.add(1, "Held story", "2026-01-01T00:00:00Z")
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("UPDATE article_checks SET verdict='held' WHERE story_id=1")
+        empty = self.page()
+        self.assertIn('<main class="home home-empty">', empty)
+        self.assertIn('No checked articles yet.', empty)
+        self.assertNotIn('Held story', empty)
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("UPDATE article_checks SET verdict='published' WHERE story_id=1")
+        populated = self.page()
+        self.assertIn('<main class="home">', populated)
+        self.assertNotIn('<main class="home home-empty">', populated)
+        self.assertIn('Held story', populated)
+        self.assertNotIn('No checked articles yet.', populated)
 
     def test_newly_checked_brief_renders_without_invalidating_existing_publication(self):
         self.add(1, "Existing publication", "2026-01-01T00:00:00Z")
