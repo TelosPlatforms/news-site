@@ -301,12 +301,31 @@ def teaser(body):
     parser = TextExtractor()
     parser.feed(m[1])
     text = " ".join("".join(parser.parts).split())
+    return text[:sentence_end(text)]
+
+
+def sentence_end(text):
     for match in re.finditer(r'[.!?]+["\u201d\u2019\']*(?=\s|$)', text):
         prefix = text[:match.end()]
         ending = prefix.rstrip("\"'\u201d\u2019")
-        if re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|"
+        if re.search(r"\b(?:U\.S|U\.K)\.$", ending, re.I):
+            # Country abbreviations can end a sentence, but also commonly
+            # precede a capitalized noun (U.S. Congress). Split only when
+            # the following word strongly suggests a new sentence.
+            following = re.match(r"\s+([A-Za-z]+)\b", text[match.end():])
+            if not following or following[1] in {
+                "A", "An", "The", "This", "That", "These", "Those", "It",
+                "They", "He", "She", "We", "I", "Its", "Their", "His", "Her",
+                "In", "On", "At", "For", "But", "However", "Meanwhile",
+                "After", "Before", "Since", "According", "There", "Now",
+            }:
+                return match.end()
+            continue
+        if re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|"
                      r"Hon|Rev|Gen|Gov|Sen|Rep|Pres|Capt|Col|Lt|Sgt|Cmdr)\.$",
                      ending, re.I):
+            continue
+        if re.search(r"(?:^|\s)(?:[A-Z]\.)+$", ending):
             continue
         # A month abbreviation followed by a day is not the end of the lead.
         if (re.search(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.$",
@@ -320,8 +339,54 @@ def teaser(body):
         if (re.search(r"\b(?:Inc|Corp|Co|Ltd)\.$", ending, re.I) and next_word and
                 (next_word[1][0].islower() or next_word[1].isupper())):
             continue
-        return prefix
-    return text
+        return match.end()
+    return len(text)
+
+
+def split_opening(rendered):
+    """Split a leading paragraph while preserving its inline HTML."""
+    match = re.match(r"<p>(.*?)</p>", rendered, re.S)
+    if not match:
+        # Keep a non-paragraph opening intact and in its original position.
+        block = re.match(r"(<blockquote>.*?</blockquote>|<h[1-6]>.*?</h[1-6]>|<ul>.*?</ul>|<ol>.*?</ol>)", rendered, re.S)
+        return (block[0], rendered[block.end():]) if block else ("", rendered)
+    tokens = re.findall(r"<[^>]+>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);|[^<&]+|[<&]", match[1])
+    text = "".join(html.unescape(t) for t in tokens if not t.startswith("<"))
+    boundary = sentence_end(text)
+    before, after, stack = [], [], []
+    count = 0
+    split = False
+    for token in tokens:
+        if token.startswith("<"):
+            if token.startswith("</"):
+                if not stack or stack[-1][0] != token[2:-1]:
+                    return "", rendered
+                stack.pop()
+            else:
+                name = token[1:].split(None, 1)[0].rstrip(">")
+                if name not in ("a", "em", "strong"):
+                    return "", rendered
+                stack.append((name, token))
+            (after if split else before).append(token)
+        else:
+            decoded = html.unescape(token)
+            remaining = boundary - count
+            if not split and remaining < len(decoded):
+                if token.startswith("&"):
+                    return "", rendered
+                before.append(token[:remaining])
+                before.extend(f"</{name}>" for name, _ in reversed(stack))
+                after.extend(tag for _, tag in stack)
+                after.append(token[remaining:])
+                split = True
+            else:
+                (after if split else before).append(token)
+            count += len(decoded)
+    if stack:
+        return "", rendered
+    opening = "<p>" + "".join(before) + "</p>"
+    rest = "".join(after)
+    return opening, ("<p>" + rest + "</p>" if rest else "") + rendered[match.end():]
 
 
 def strip_sources(body):
@@ -427,13 +492,21 @@ def source_date(article):
 
 def index_page(articles, stylesheet):
     entries = []
-    for a in articles:
-        entries.append(f'<article id="story-{a["slug"]}" class="story"><h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
-                       f'<p class="meta">{source_date(a)}</p>'
-                       f'{markdown(a["body"])}<section class="sources"><h3>Sources</h3><ul>'
-                       + "".join(f'<li><a href="{html.escape(link, quote=True)}">{html.escape(name)}</a></li>'
-                                 for name, link in a["sources"])
-                       + '</ul></section></article>')
+    for index, a in enumerate(articles):
+        body = markdown(a["body"])
+        sources = ('<section class="sources"><h3>Sources</h3><ul>'
+                   + "".join(f'<li><a href="{html.escape(link, quote=True)}">{html.escape(name)}</a></li>'
+                             for name, link in a["sources"])
+                   + '</ul></section>')
+        if index:
+            opening, rest = split_opening(body)
+            body = opening + '<details><summary>Read the full story</summary>' + rest + sources + '</details>'
+        else:
+            body += sources
+        shortcut = (f'<a class="secondary-shortcut" href="#story-{html.escape(articles[1]["slug"], quote=True)}">Skip to secondary stories</a>'
+                    if index == 0 and len(articles) > 1 else '')
+        entries.append(f'<article id="story-{a["slug"]}" class="story">{shortcut}<h2><a href="articles/{a["slug"]}.html">{html.escape(a["title"])}</a></h2>'
+                       f'<p class="meta">{source_date(a)}</p>{body}</article>')
     if entries:
         contents = '<div class="front-stories"><div class="lead">' + entries[0] + '</div>'
         if len(entries) > 1:
