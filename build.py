@@ -308,7 +308,20 @@ def sentence_end(text):
     for match in re.finditer(r'[.!?]+["\u201d\u2019\']*(?=\s|$)', text):
         prefix = text[:match.end()]
         ending = prefix.rstrip("\"'\u201d\u2019")
-        if re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|"
+        if re.search(r"\b(?:U\.S|U\.K)\.$", ending, re.I):
+            # Country abbreviations can end a sentence, but also commonly
+            # precede a capitalized noun (U.S. Congress). Split only when
+            # the following word strongly suggests a new sentence.
+            following = re.match(r"\s+([A-Za-z]+)\b", text[match.end():])
+            if not following or following[1] in {
+                "A", "An", "The", "This", "That", "These", "Those", "It",
+                "They", "He", "She", "We", "I", "Its", "Their", "His", "Her",
+                "In", "On", "At", "For", "But", "However", "Meanwhile",
+                "After", "Before", "Since", "According", "There", "Now",
+            }:
+                return match.end()
+            continue
+        if re.search(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|"
                      r"Hon|Rev|Gen|Gov|Sen|Rep|Pres|Capt|Col|Lt|Sgt|Cmdr)\.$",
                      ending, re.I):
             continue

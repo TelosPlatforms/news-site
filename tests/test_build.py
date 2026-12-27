@@ -27,6 +27,18 @@ class BuildTests(unittest.TestCase):
             ('[One sentence.](https://example.org/a)', 'One sentence.'),
             ('The company spoke on Dec. 24, 2026. It gave details.',
              'The company spoke on Dec. 24, 2026.'),
+            ('Apple launched the product in the U.S. It will be available next week.',
+             'Apple launched the product in the U.S.'),
+            ('The company launched in the U.K. The product arrives next week.',
+             'The company launched in the U.K.'),
+            ('The U.S. Congress approved the measure. It takes effect next year.',
+             'The U.S. Congress approved the measure.'),
+            ('The U.K. government announced a change. It starts next year.',
+             'The U.K. government announced a change.'),
+            ('The company launched in [the U.S.](https://example.org/us) It will expand later.',
+             'The company launched in the U.S.'),
+            ('Only 23,068 moved to the U.S. In the early 1930s, more people emigrated.',
+             'Only 23,068 moved to the U.S.'),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
@@ -36,6 +48,7 @@ class BuildTests(unittest.TestCase):
                 parts = ET.fromstring('<div>' + opening + rest + '</div>')
                 first = ET.fromstring('<div>' + opening + '</div>')
                 self.assertEqual(''.join(first.itertext()), expected)
+                self.assertEqual(build.teaser(body), expected)
                 self.assertEqual(''.join(parts.itertext()), ''.join(original.itertext()))
                 self.assertEqual(set(x.get('href') for x in parts.iter('a')),
                                  set(x.get('href') for x in original.iter('a')))
