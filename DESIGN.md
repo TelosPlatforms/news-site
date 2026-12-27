@@ -41,8 +41,8 @@ spacing:
 
 A quiet research bulletin for readers scanning checked news in ordinary indoor
 light. The news is the interface: show each complete article once, immediately
-after a compact masthead, with its sources at the end. Both the stream and
-individual articles use the same reading frame.
+after a compact masthead, with its sources at the end. The homepage leads with
+the newest story beside a group of secondary stories on wide screens.
 
 ## Colors
 
@@ -59,9 +59,13 @@ balance across lines and paragraphs use pretty wrapping where supported.
 
 ## Layout
 
-The centered column is capped at 60ch (roughly 65–75 characters of proportional
-prose). At 480px and below the single column has 16px side padding and reduced
-story spacing. Long titles and URLs wrap rather than widening the page.
+Individual article pages use a centered 60ch reading frame. The homepage uses a
+wider 110ch frame, with a prominent lead and secondary stories in adjacent
+columns when there is room; a single story keeps the 60ch measure. Prose remains
+capped at 60ch. Below 900px the homepage stacks in reading order, lead first.
+At 480px and below pages have 16px side padding and reduced story spacing;
+otherwise they have 24px gutters. Long titles and URLs wrap rather than widening
+the page.
 
 ## Components
 
