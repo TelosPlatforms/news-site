@@ -31,8 +31,14 @@ main {
 .front-stories > * { min-width: 0; }
 .front-stories .story { max-width: 60ch; }
 .lead .story h2 { font-weight: 800; }
+.secondary-shortcut { display: inline-block; margin-bottom: 1rem; }
+.story summary { color: var(--link); cursor: pointer; text-decoration: underline; text-underline-offset: 0.16em; }
+.story summary:hover { color: var(--link-hover); text-decoration-thickness: 2px; }
+.story summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
+.story details[open] summary { margin-bottom: 1.15rem; }
 
 @media (min-width: 900px) {
+  .secondary-shortcut { display: none; }
   .front-stories:has(.secondary) {
     display: grid;
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);

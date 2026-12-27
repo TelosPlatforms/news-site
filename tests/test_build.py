@@ -18,6 +18,50 @@ import writer
 
 
 class BuildTests(unittest.TestCase):
+    def test_secondary_opening_preserves_markup_and_all_body_text(self):
+        cases = [
+            ('Dr. J. Smith said [the trial worked. More details](https://example.org/test) today. Next.',
+             'Dr. J. Smith said the trial worked.'),
+            ('**The team & partners** said “It worked.” Another sentence.\n\n> A quoted block.',
+             'The team & partners said “It worked.”'),
+            ('[One sentence.](https://example.org/a)', 'One sentence.'),
+            ('The company spoke on Dec. 24, 2026. It gave details.',
+             'The company spoke on Dec. 24, 2026.'),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                rendered = build.markdown(body)
+                opening, rest = build.split_opening(rendered)
+                original = ET.fromstring('<div>' + rendered + '</div>')
+                parts = ET.fromstring('<div>' + opening + rest + '</div>')
+                first = ET.fromstring('<div>' + opening + '</div>')
+                self.assertEqual(''.join(first.itertext()), expected)
+                self.assertEqual(''.join(parts.itertext()), ''.join(original.itertext()))
+                self.assertEqual(set(x.get('href') for x in parts.iter('a')),
+                                 set(x.get('href') for x in original.iter('a')))
+        rendered = build.markdown('> A quote first. Still quoted.\n\nA following paragraph.')
+        opening, rest = build.split_opening(rendered)
+        self.assertEqual(opening + rest, rendered)
+        self.assertTrue(opening.startswith('<blockquote>'))
+
+    def test_secondary_disclosures_and_shortcut(self):
+        self.add(1, 'First', '2026-01-03T00:00:00Z')
+        self.assertNotIn('Skip to secondary stories', self.page())
+        self.add(2, 'Second', '2026-01-02T00:00:00Z')
+        self.add(3, 'Third', '2026-01-01T00:00:00Z')
+        page = self.page()
+        self.assertEqual(page.count('Skip to secondary stories'), 1)
+        self.assertIn('href="#story-2"', page)
+        self.assertEqual(page.count('<details>'), 2)
+        lead = page.split('<article id="story-1"', 1)[1].split('</article>', 1)[0]
+        self.assertNotIn('<details>', lead)
+        for sid in (2, 3):
+            story = page.split(f'<article id="story-{sid}"', 1)[1].split('</article>', 1)[0]
+            self.assertLess(story.index('<p>fact'), story.index('<details>'))
+            self.assertLess(story.index('<summary>Read the full story</summary>'), story.index('<h3>Sources</h3>'))
+            self.assertEqual(story.count(f'href="https://example.com/{sid}"'), 1)
+            self.assertNotIn('<details open', story)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

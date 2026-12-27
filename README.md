@@ -727,8 +727,10 @@ This reads mapped Markdown plus the SQLite check records, and writes
 articles with a matching successful digest and no pending write are rendered.
 Malformed or changed files are skipped. The front page places the newest complete
 article as the lead beside grouped secondary stories on wide screens, stacking
-them in the same order on narrow screens. Each headline links to its individual
-page. Articles and
+them in the same order on narrow screens. Secondary stories show their opening
+sentence and can be expanded in place to read the rest and their sources without
+JavaScript. On narrow screens a shortcut above the lead headline jumps to the
+first secondary story. Each headline links to its individual page. Articles and
 source lists are rendered with escaped text and validated links, one per mapped story,
 newest valid source publication time first (story ID breaks ties). If none are
 eligible, the page shows an empty state. The index includes every eligible
