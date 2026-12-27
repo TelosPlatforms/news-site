@@ -61,6 +61,27 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("2 sources", page)
         self.assertLess(page.index("<p>fact"), page.index("<h3>Sources</h3>"))
 
+    def test_homepage_groups_lead_and_secondary_without_changing_article_pages(self):
+        empty = self.page()
+        self.assertIn('<main class="home">', empty)
+        self.assertNotIn('class="front-stories"', empty)
+        self.add(3, "Undated", "invalid")
+        one = self.page()
+        self.assertIn('<div class="front-stories"><div class="lead"><article id="story-3"', one)
+        self.assertNotIn('class="secondary"', one)
+        self.add(2, "Same time second", "2026-01-01T00:00:00Z")
+        self.add(1, "Same time first", "2026-01-01T00:00:00Z")
+        page = self.page()
+        self.assertIn('<div class="front-stories"><div class="lead"><article id="story-1"', page)
+        self.assertIn('<div class="secondary"><article id="story-2"', page)
+        self.assertLess(page.index("Same time first"), page.index("Same time second"))
+        self.assertLess(page.index("Same time second"), page.index("Undated"))
+        self.assertEqual(page.count('<h3>Sources</h3>'), 3)
+        article = (self.out.parent / "articles/1.html").read_text()
+        self.assertIn('<body><main>', article)
+        self.assertNotIn('<main class="home">', article)
+        self.assertIn("width: min(100% - 3rem, 60ch)", build.STYLESHEET.read_text())
+
     def test_newly_checked_brief_renders_without_invalidating_existing_publication(self):
         self.add(1, "Existing publication", "2026-01-01T00:00:00Z")
         path = self.add(2, "Brief", "2026-02-01T00:00:00Z")
@@ -111,7 +132,8 @@ class BuildTests(unittest.TestCase):
         self.assertLess(page.index("Article 31"), page.index("Article 01"))
         self.assertIn('href="articles/1.html"', page)
         rss = ET.parse(self.out.parent / "feed.xml")
-        self.assertEqual(len(rss.findall("./channel/item")), 30)
+        self.assertEqual([item.findtext("title") for item in rss.findall("./channel/item")],
+                         [f"Article {sid:02d}" for sid in range(31, 1, -1)])
 
     def test_single_headlines_precede_complete_stories(self):
         for sid in range(1, 5):

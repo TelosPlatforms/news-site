@@ -391,14 +391,15 @@ def load_article(path, data=None):
         raise BuildError(f"{path}: {exc}") from exc
 
 
-def shell(title, content, stylesheet):
+def shell(title, content, stylesheet, main_class=""):
+    main_attribute = f' class="{main_class}"' if main_class else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <style>
 {stylesheet}
-</style></head><body><main>{content}</main></body></html>
+</style></head><body><main{main_attribute}>{content}</main></body></html>
 """
 
 
@@ -433,8 +434,15 @@ def index_page(articles, stylesheet):
                        + "".join(f'<li><a href="{html.escape(link, quote=True)}">{html.escape(name)}</a></li>'
                                  for name, link in a["sources"])
                        + '</ul></section></article>')
-    contents = "\n".join(entries) if entries else '<p class="empty">No checked articles yet.</p>'
-    return shell("News", '<header class="masthead"><h1>News</h1></header>' + contents, stylesheet)
+    if entries:
+        contents = '<div class="front-stories"><div class="lead">' + entries[0] + '</div>'
+        if len(entries) > 1:
+            contents += '<div class="secondary">' + "\n".join(entries[1:]) + '</div>'
+        contents += '</div>'
+    else:
+        contents = '<p class="empty">No checked articles yet.</p>'
+    return shell("News", '<header class="masthead"><h1>News</h1></header>' + contents,
+                 stylesheet, main_class="home")
 
 
 def feed(articles, base):

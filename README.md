@@ -725,8 +725,10 @@ This reads mapped Markdown plus the SQLite check records, and writes
 `public/index.html`, `public/articles/<filename-stem>.html`, and
 `public/feed.xml`, creating `public/` if needed. Only `status: published`
 articles with a matching successful digest and no pending write are rendered.
-Malformed or changed files are skipped. The front page is a single stream of
-complete articles, each headed by a link to its individual page. Articles and
+Malformed or changed files are skipped. The front page places the newest complete
+article as the lead beside grouped secondary stories on wide screens, stacking
+them in the same order on narrow screens. Each headline links to its individual
+page. Articles and
 source lists are rendered with escaped text and validated links, one per mapped story,
 newest valid source publication time first (story ID breaks ties). If none are
 eligible, the page shows an empty state. The index includes every eligible
